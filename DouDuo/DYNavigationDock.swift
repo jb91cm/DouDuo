@@ -397,26 +397,31 @@ struct DYNativeVideoActions: View {
             }
         }
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Group {
-                    if let onBack { standaloneControls(onBack) }
-                    else { cleanButton }
-                }
-                .background(DYToolbarFrameReader { frame, height in
-                    withTransaction(Transaction(animation: nil)) {
-                        anchorFrame = frame
-                        windowHeight = height
+            // NOTE: ToolbarContent.hidden(_:) is marked unavailable in the iOS 27.1 SDK,
+            // so the item is included conditionally instead of being hidden.
+            if onBack != nil && verticalEdge != nil {
+                ToolbarItem(placement: .primaryAction) {
+                    Group {
+                        if let onBack { standaloneControls(onBack) }
+                        else { cleanButton }
                     }
-                })
+                    .background(DYToolbarFrameReader { frame, height in
+                        withTransaction(Transaction(animation: nil)) {
+                            anchorFrame = frame
+                            windowHeight = height
+                        }
+                    })
+                }
+                .axisBehavior(.verticalPreferred)
+                .visibilityPriority(.high)
             }
-            .axisBehavior(.verticalPreferred)
-            .visibilityPriority(.high)
-            .hidden(onBack == nil || verticalEdge == nil)
 
             // The stable controls anchor is independent of this group's size.
             // A new item identity invalidates the native cached fitting size.
             ToolbarItem(id: "video-actions-\(Int(slotHeight))-\(Int(standaloneBottomClearance))", placement: .bottomBar) {
-                if verticalEdge != nil, let actions {
+                // NOTE: ToolbarContent.hidden(_:) is unavailable in the iOS 27.1 SDK;
+                // the isClean case is folded into this condition instead.
+                if verticalEdge != nil, let actions, !isClean {
                     VStack(spacing: 4) {
                         DYAuthorAvatarControl(image: actions.avatarImage, name: actions.authorName,
                                               onAuthor: actions.onAuthor, follow: actions.follow)
@@ -438,7 +443,6 @@ struct DYNativeVideoActions: View {
             .sharedBackgroundVisibility(.hidden)
             .axisBehavior(.verticalPreferred)
             .visibilityPriority(.high)
-            .hidden(actions == nil || verticalEdge == nil || isClean)
         }
         // Retain the last measured slot across navigation and sheets.
     }
