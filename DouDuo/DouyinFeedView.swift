@@ -4033,20 +4033,16 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     }
 
     /// 保留原版频道切换；两侧操作及安全区由系统导航栏管理。
-    /// 截图布局：最左侧加 LIVE 图标按钮（点按进直播频道），文字 tab 只留现成栏目关注/推荐，
+    /// 截图布局：最左侧加“直播”文字按钮（点按进直播频道），文字 tab 只留现成栏目关注/推荐，
     /// 不加 STEM、不加社区/好友；左右滑切频道仍按原顺序（关注/直播/推荐）走。
     private var topBar: some View {
         HStack(spacing: 0) {
             if screenshotLayout {
                 Button { tapChannel(.live) } label: {
-                    VStack(spacing: 2) {
-                        Image(systemName: DYTab.live.symbol)
-                            .font(.system(size: 18, weight: .medium))
-                        Text("LIVE").font(.caption2.weight(.semibold))
-                    }
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
-                    .accessibilityIdentifier("douyin.channel.live.icon")
+                    Text("直播").font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                        .accessibilityIdentifier("douyin.channel.live.icon")
                 }
                 .buttonStyle(.plain)
                 .frame(maxWidth: .infinity)
@@ -4671,6 +4667,13 @@ struct DYClassicVideoPage: View {
             || (!DYDuoMetrics.isDuoHardware && vSize == .regular))
     }
     private var railWidth: CGFloat { hSize == .compact ? 50 : 54 }
+    /// 截图布局底部行居中要扣掉的右侧 Dock 列宽：运行时量到的系统列宽，
+    /// 不是写死的数——窗口安全区（折叠/展开会变）和布局 rail 宽取大者，
+    /// 口径和 contentInsets.trailing 保持一致；没有竖栏时为 0。
+    private var dockColumnReserve: CGFloat {
+        guard bottomBar == 0, verticalBarEdge != nil else { return 0 }
+        return max(systemColumnInset, railWidth + chromeSidePadding)
+    }
     private var chromeSidePadding: CGFloat { 12 }
     private var videoWindow: UIWindow? {
         UIApplication.shared.connectedScenes
@@ -4756,8 +4759,6 @@ struct DYClassicVideoPage: View {
     @State private var showOptions = false
     // 截图布局（“经典”家族内）：右侧互动收掉、底部改横排互动行。
     @AppStorage(DYClassicToggles.screenshotLayoutKey) private var screenshotLayout = false
-    /// 底部互动行那层液态玻璃的染色，设置 → 界面 → 液态玻璃颜色里改，默认黑色半透明。
-    @AppStorage(DYGlassTint.key) private var glassTintHex = DYGlassTint.defaultHex
     @State private var relatedWords: [String] = []
     @State private var relatedQuery: String?
     @FocusState private var danmakuFocused: Bool
@@ -4871,6 +4872,10 @@ struct DYClassicVideoPage: View {
                 interactionRow(fg)
                     .frame(maxWidth: bottomBar > 0 ? 560 : .infinity, alignment: .center)
                     .padding(.horizontal, chromeSidePadding)
+                    // 竖栏：右侧系统 Dock 占了一列，整排要在“屏幕宽 − Dock 列宽”里居中，
+                    // 不是按全屏居中（否则右端伸到 Dock 下面）。列宽是运行时量到的系统列宽，
+                    // 折叠/展开会变，跟着重算；不是写死的偏移。经典模式没有右侧 Dock，不扣。
+                    .padding(.trailing, dockColumnReserve)
                     .padding(.bottom, mediaBottomInsetBase)
             }
         }
@@ -4999,7 +5004,6 @@ struct DYClassicVideoPage: View {
                     .accessibilityIdentifier("douyin.video.music")
             }
             if screenshotLayout {
-                searchPill(fg)
                 if item.aiDeclaration != nil {
                     Text("AI 生成")
                         .font(.caption2.weight(.semibold))
@@ -5084,29 +5088,26 @@ struct DYClassicVideoPage: View {
     /// 大小和原图一致（爱心 30×27、气泡 29×29、书签 22×24、分享 28×27）；TikTok 这排
     /// 本来就是实心白图标，点赞变红、收藏变黄只换颜色，不用另做实心版。
     /// 注意：右侧竖胶囊里的收藏是星星（其它模式共用，别动）；这一行才用书签。
-    /// 这一行单独贴底、居中（TikTok 展开布局那样），不在 info() 里；进度条 + 信息块
-    /// 靠 mediaBottomInset 里的 screenshotRowLift 整块抬高避开它。
-    /// 底衬是染成半透明黑的液态玻璃（TikTok 那个深色玻璃底），亮视频上也看得清。
-    /// 颜色可以在设置 → 界面 → 液态玻璃颜色里自己改，默认黑色。
+    /// 这一行单独贴底，在“屏幕宽 − 右侧 Dock 列宽”里居中（TikTok 展开布局那样），不在 info() 里；
+    /// 进度条 + 信息块靠 mediaBottomInset 里的 screenshotRowLift 整块抬高避开它。
+    /// 没有底衬：四个按钮直接浮在视频上。
     private func interactionRow(_ fg: Color) -> some View {
         HStack(spacing: 28) {
-            rowItem(imageName: "TikTokShareIcon", imageSize: CGSize(width: 32, height: 31),
+            rowItem(imageName: "TikTokShareIcon", imageSize: CGSize(width: 28, height: 27),
                     text: DYFormat.count(item.stats.share),
                     tint: fg, id: "douyin.share", action: { showShare = true })
-            rowItem(imageName: "TikTokCollectIcon", imageSize: CGSize(width: 26, height: 28),
+            rowItem(imageName: "TikTokCollectIcon", imageSize: CGSize(width: 22, height: 24),
                     text: DYFormat.count(item.stats.collect + (collected ? 1 : 0)),
                     tint: collected ? theme.status.warning.color(for: scheme) : fg,
                     id: "douyin.collect", action: onCollect)
-            rowItem(imageName: "TikTokCommentIcon", imageSize: CGSize(width: 33, height: 33),
+            rowItem(imageName: "TikTokCommentIcon", imageSize: CGSize(width: 29, height: 29),
                     text: DYFormat.count(item.stats.comment),
                     tint: fg, id: "douyin.comments", action: onComments)
-            rowItem(imageName: "TikTokLikeIcon", imageSize: CGSize(width: 34, height: 31),
+            rowItem(imageName: "TikTokLikeIcon", imageSize: CGSize(width: 30, height: 27),
                     text: DYFormat.count(item.stats.digg + (liked ? 1 : 0)),
                     tint: liked ? theme.status.danger.color(for: scheme) : fg,
                     id: "douyin.like", action: onLike)
         }
-        .padding(.horizontal, 22).padding(.vertical, 12)
-        .dyPanelGlass(in: .capsule, tint: DYGlassTint.color(hex: glassTintHex).opacity(DYGlassTint.opacity))
         .frame(maxWidth: .infinity, alignment: .center)
     }
 
@@ -5118,7 +5119,7 @@ struct DYClassicVideoPage: View {
                     .resizable().scaledToFit()
                     .frame(width: imageSize.width, height: imageSize.height)
                 if !text.isEmpty {
-                    Text(text).font(.subheadline.weight(.semibold)).monospacedDigit().lineLimit(1)
+                    Text(text).font(.system(size: 13, weight: .semibold)).monospacedDigit().lineLimit(1)
                 }
             }
             .foregroundStyle(tint)
