@@ -5077,22 +5077,26 @@ struct DYClassicVideoPage: View {
     }
 
     /// 截图布局：底部横排互动行（点赞 / 评论 / 收藏 / 分享），就是右侧胶囊那四个控件
-    /// （actions.like / .comments / .collect / .share）移到下面横排：同一批回调、同一个数量，
-    /// 图标也沿用同一套 SF Symbol（爱心、带点气泡、书签、弯箭头），分享按 TikTok 样式用实心。
+    /// （actions.like / .comments / .collect / .share）移到下面横排：同一批回调、同一个数量。
+    /// 图标是从 TikTok 展开截图里直接抠出来的（TikTokLike/Comment/Collect/ShareIcon），
+    /// 大小和原图一致（爱心 30×27、气泡 29×29、书签 22×24、分享 28×27）；TikTok 这排
+    /// 本来就是实心白图标，点赞变红、收藏变黄只换颜色，不用另做实心版。
     /// 注意：右侧竖胶囊里的收藏是星星（其它模式共用，别动）；这一行才用书签。
     /// 这一行单独贴底、居中（TikTok 展开布局那样），不在 info() 里；进度条 + 信息块
     /// 靠 mediaBottomInset 里的 screenshotRowLift 整块抬高避开它。
     private func interactionRow(_ fg: Color) -> some View {
         HStack(spacing: 28) {
-            rowItem(icon: "arrowshape.turn.up.right.fill", text: DYFormat.count(item.stats.share),
+            rowItem(imageName: "TikTokShareIcon", imageSize: CGSize(width: 32, height: 31),
+                    text: DYFormat.count(item.stats.share),
                     tint: fg, id: "douyin.share", action: { showShare = true })
-            rowItem(icon: collected ? "bookmark.fill" : "bookmark",
+            rowItem(imageName: "TikTokCollectIcon", imageSize: CGSize(width: 26, height: 28),
                     text: DYFormat.count(item.stats.collect + (collected ? 1 : 0)),
                     tint: collected ? theme.status.warning.color(for: scheme) : fg,
                     id: "douyin.collect", action: onCollect)
-            rowItem(icon: "ellipsis.bubble", text: DYFormat.count(item.stats.comment),
+            rowItem(imageName: "TikTokCommentIcon", imageSize: CGSize(width: 33, height: 33),
+                    text: DYFormat.count(item.stats.comment),
                     tint: fg, id: "douyin.comments", action: onComments)
-            rowItem(icon: liked ? "heart.fill" : "heart",
+            rowItem(imageName: "TikTokLikeIcon", imageSize: CGSize(width: 34, height: 31),
                     text: DYFormat.count(item.stats.digg + (liked ? 1 : 0)),
                     tint: liked ? theme.status.danger.color(for: scheme) : fg,
                     id: "douyin.like", action: onLike)
@@ -5100,11 +5104,13 @@ struct DYClassicVideoPage: View {
         .frame(maxWidth: .infinity, alignment: .center)
     }
 
-    private func rowItem(icon: String, text: String, tint: Color, id: String, action: @escaping () -> Void) -> some View {
+    private func rowItem(imageName: String, imageSize: CGSize, text: String, tint: Color, id: String, action: @escaping () -> Void) -> some View {
         Button(action: { if !boost.blocksTap { action() } }) {
             HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.system(size: 20, weight: .regular, design: .rounded))
+                Image(imageName)
+                    .renderingMode(.template)
+                    .resizable().scaledToFit()
+                    .frame(width: imageSize.width, height: imageSize.height)
                 if !text.isEmpty {
                     Text(text).font(.subheadline.weight(.semibold)).monospacedDigit().lineLimit(1)
                 }
