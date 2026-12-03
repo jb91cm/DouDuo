@@ -4018,8 +4018,9 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         Button {
             openSearch()
         } label: {
+            // TikTok 的搜索图标是细线放大镜，SF Symbol 用细字重画，粗的不好看。
             Image(systemName: "magnifyingglass")
-                .font(.title2)
+                .font(.system(size: 22, weight: .light))
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
@@ -4040,8 +4041,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                 Button { tapChannel(.live) } label: {
                     VStack(spacing: 2) {
                         Image(systemName: DYTab.live.symbol)
-                            .font(.system(size: 20, weight: .semibold))
-                        Text("LIVE").font(.caption2.weight(.bold))
+                            .font(.system(size: 18, weight: .medium))
+                        Text("LIVE").font(.caption2.weight(.semibold))
                     }
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
@@ -4054,7 +4055,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             ForEach(topBarChannels, id: \.self) { channel in
                 Button { tapChannel(channel) } label: {
                     VStack(spacing: 3) {
-                        Text(channel.title).font(.headline.weight(tab == channel ? .bold : .medium))
+                        Text(channel.title).font(.system(size: 16, weight: tab == channel ? .semibold : .regular))
                             .foregroundStyle(.white.opacity(tab == channel ? 1 : 0.62))
                         Capsule().fill(.white).frame(width: 16, height: 3)
                             .opacity(tab == channel ? 1 : 0)
@@ -4690,12 +4691,18 @@ struct DYClassicVideoPage: View {
         return max(chromeSidePadding, systemColumnInset / 2 - railWidth / 2
                    + theme.media.expandedRailOpticalInset)
     }
-    private var mediaBottomInset: CGFloat {
+    private var mediaBottomInsetBase: CGFloat {
         // A vertical system toolbar already occupies the side column. After
         // rotation NavigationStack can retain its previous bottom-bar inset;
         // only the physical home-indicator inset belongs below this video.
         bottomBar > 0 ? bottomBar + 4
             : systemBars && verticalBarEdge != nil ? DYDuoMetrics.windowBottomInset : insets.bottom
+    }
+    /// 截图布局：底部四个互动按钮单独贴底（居中一排），进度条 + 作者信息块整块
+    /// 往上抬一个按钮行的高度避开它们——左右和宽度都不动。
+    private var screenshotRowLift: CGFloat { 40 }
+    private var mediaBottomInset: CGFloat {
+        mediaBottomInsetBase + (screenshotLayout ? screenshotRowLift : 0)
     }
     private var contentInsets: EdgeInsets {
         guard systemBars else { return EdgeInsets() }
@@ -4855,6 +4862,15 @@ struct DYClassicVideoPage: View {
                     .padding(contentInsets)
                     .padding(.bottom, DYDuoMetrics.mediaBottomPadding(mediaBottomInset) + (item.images.isEmpty ? 16 * ui : 16) + (bottomBar > 0 ? 14 : 0))
             }
+
+            // 截图布局：底部四个互动按钮单独贴底、居中一排（TikTok 展开布局那样），
+            // 在进度条下面；作者信息块贴左不动，进度条 + 信息块整块抬高避开它。
+            if screenshotLayout && !cleanScreen && !inlineCommentVisible {
+                interactionRow(fg)
+                    .frame(maxWidth: bottomBar > 0 ? 560 : .infinity, alignment: .center)
+                    .padding(.horizontal, chromeSidePadding)
+                    .padding(.bottom, mediaBottomInsetBase)
+            }
         }
         .overlay(alignment: .trailing) {
             if !screenshotLayout, !cleanScreen && !inlineCommentVisible && !inlineNavigation && (!systemBars || verticalBarEdge == nil || bottomBar > 0) {
@@ -4982,7 +4998,6 @@ struct DYClassicVideoPage: View {
             }
             if screenshotLayout {
                 searchPill(fg)
-                interactionRow(fg)
                 if item.aiDeclaration != nil {
                     Text("AI 生成")
                         .font(.caption2.weight(.semibold))
@@ -5065,8 +5080,8 @@ struct DYClassicVideoPage: View {
     /// （actions.like / .comments / .collect / .share）移到下面横排：同一批回调、同一个数量，
     /// 图标也沿用同一套 SF Symbol（爱心、带点气泡、书签、弯箭头），分享按 TikTok 样式用实心。
     /// 注意：右侧竖胶囊里的收藏是星星（其它模式共用，别动）；这一行才用书签。
-    /// 截图布局：底部横排互动行——TikTok 展开布局里这四个按钮是居中在底部一排的
-    ///（图标 + 数字并排），不是靠左贴在文案下面，所以用整宽居中。
+    /// 这一行单独贴底、居中（TikTok 展开布局那样），不在 info() 里；进度条 + 信息块
+    /// 靠 mediaBottomInset 里的 screenshotRowLift 整块抬高避开它。
     private func interactionRow(_ fg: Color) -> some View {
         HStack(spacing: 28) {
             rowItem(icon: liked ? "heart.fill" : "heart",
@@ -5082,9 +5097,6 @@ struct DYClassicVideoPage: View {
             rowItem(icon: "arrowshape.turn.up.right.fill", text: DYFormat.count(item.stats.share),
                     tint: fg, id: "douyin.share", action: { showShare = true })
         }
-        // 作者信息块（@名字 / 文案 / 日期地点 / 音乐行）与这一行的空隙：约一个互动行高度，
-        // 展开 / 合上 / 竖屏都靠这段流式间距，不用绝对坐标。
-        .padding(.top, 20)
         .frame(maxWidth: .infinity, alignment: .center)
     }
 
