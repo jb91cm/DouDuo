@@ -1,0 +1,22 @@
+workflows:
+  doudou-ios-unsigned:
+    name: DouDuo iOS Unsigned
+    instance_type: mac_mini_m4
+    environment:
+      xcode: 27.1
+    scripts:
+      - name: Fetch VLCKit
+        script: |
+          ./scripts/fetch-vlckit.sh
+      - name: Build DouDuo (unsigned, Release)
+        script: |
+          xcodebuild -project DouDuo.xcodeproj -scheme DouDuo -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' build CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY= CODE_SIGNING_REQUIRED=NO
+      - name: Package unsigned IPA
+        script: |
+          APP_PATH=$(find "$HOME/Library/Developer/Xcode/DerivedData" -path '*Build/Products/Release-iphoneos/DouDuo.app' -type d | head -n 1)
+          echo "Found app: $APP_PATH"
+          test -n "$APP_PATH" && test -d "$APP_PATH"
+          python3 scripts/package_unsigned.py "$APP_PATH" out
+    artifacts:
+      - out/*.ipa
+      - out/*.sha256
