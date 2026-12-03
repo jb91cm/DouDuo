@@ -93,6 +93,12 @@ struct DYHomeReselectionGuard: UIViewControllerRepresentable {
     }
 }
 
+/// 截图布局开关的持久化键（默认关，只在经典家族里生效）：
+/// 顶部 LIVE + 关注/推荐、互动放底部横排、左下作者胶囊。导航本身不归它管。
+enum DYClassicToggles {
+    static let screenshotLayoutKey = "douyin_screenshot_layout_v1"
+}
+
 /// Let the system compress tabs before video actions when its shared vertical
 /// column runs out of room. The expanded selector remains a native TabView.
 struct DYSystemTabBar: ViewModifier {
@@ -100,7 +106,18 @@ struct DYSystemTabBar: ViewModifier {
     var owner: DYMainTab? = nil
     @AppStorage(DDChromeMode.key) private var mode = DDChromeMode.classic.rawValue
     @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 27.1, *), mode == DDChromeMode.duoClassic.rawValue {
+        if #available(iOS 27.1, *), mode == DDChromeMode.duoDock.rawValue {
+            // “竖栏”布局：老版系统竖栏 Dock（v1.3.14–v1.7.5 的经典导航，cde540e 之前）。
+            // 视频互动胶囊和 Dock 共用同一根竖栏，空间不够时系统先压缩页签；没有底部文字栏。
+            content.toolbarVisibility(hidden ? .hidden : .visible, for: .tabBar)
+                .toolbarVerticalCompressionBehavior(.prefersToolbarItems)
+                .toolbarBackgroundVisibility(.hidden, for: .bottomBar)
+                .tabBarMinimizeBehavior(.never)
+                .onChange(of: hidden, initial: true) { _, h in
+                    if let owner { DYClassicBarState.shared.set(owner, hidden: h) }
+                }
+        } else if #available(iOS 27.1, *), mode == DDChromeMode.duoClassic.rawValue {
+            // “经典”布局（2.0.0 默认）：隐藏系统 tabBar，导航改走底部 50pt 文字栏。
             content.toolbarVisibility(.hidden, for: .tabBar)
                 .toolbarVerticalBehavior(.disabled)
                 .toolbarBackgroundVisibility(.hidden, for: .bottomBar)

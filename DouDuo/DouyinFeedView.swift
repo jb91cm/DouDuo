@@ -2961,16 +2961,23 @@ struct DDClassicTopInset: ViewModifier {
 /// - rail 简洁：页签收进右侧功能栏的圆形模块入口，搜索进该入口的菜单
 /// - minimal 极简：同简洁，并且隐藏作者和标题
 enum DDChromeMode: String, CaseIterable, Identifiable {
-    case classic, rail, minimal, duoClassic
+    case classic, rail, minimal, duoClassic, duoDock
     static let key = "douyin_chrome_mode_v1"
     var id: String { rawValue }
     var title: String {
-        switch self { case .classic: "默认"; case .rail: "简洁"; case .minimal: "极简"; case .duoClassic: "经典" }
+        switch self { case .classic: "默认"; case .rail: "简洁"; case .minimal: "极简"; case .duoClassic: "经典"; case .duoDock: "竖栏" }
     }
     var symbol: String {
-        switch self { case .classic: "rectangle.topthird.inset.filled"; case .rail: "sidebar.right"; case .minimal: "rectangle"; case .duoClassic: "play.rectangle.on.rectangle" }
+        switch self { case .classic: "rectangle.topthird.inset.filled"; case .rail: "sidebar.right"; case .minimal: "rectangle"; case .duoClassic: "play.rectangle.on.rectangle"; case .duoDock: "dock.rectangle" }
     }
     var usesRail: Bool { self == .rail || self == .minimal }
+    /// 经典家族：经典 + 竖栏。两者都走经典那套根视图/视频页/分享/消息排版，
+    /// 差别只在导航：经典用底部 50pt 文字栏，竖栏用老版系统竖栏 Dock（v1.3.14–v1.7.5）。
+    /// “竖栏”不是开关，是界面模式里的一个选项（设置 → 界面模式），和默认/简洁/极简/经典并列。
+    var isClassicFamily: Bool { self == .duoClassic || self == .duoDock }
+    static func isClassicFamily(rawValue: String) -> Bool {
+        rawValue == duoClassic.rawValue || rawValue == duoDock.rawValue
+    }
     static var availableCases: [Self] {
         if #available(iOS 27.1, *) { return allCases }
         return [.classic, .rail, .minimal]
@@ -3118,7 +3125,7 @@ struct DYVideoPage: View {
 
     var body: some View {
         Group {
-            if #available(iOS 27.1, *), chromeModeRaw == DDChromeMode.duoClassic.rawValue {
+            if #available(iOS 27.1, *), DDChromeMode.isClassicFamily(rawValue: chromeModeRaw) {
                 DYClassicVideoPage(item: item, isCurrent: isCurrent && !searchCoversVideo && !filterPresented, insets: insets, resume: resume,
                     liked: liked, collected: collected, onLike: onLike, onCollect: onCollect,
                     onDoubleTap: onDoubleTap, onComments: onComments, onAuthor: onAuthor,
@@ -3151,7 +3158,7 @@ struct DouyinFeedScreen: View {
     @StateObject private var shared = DYFeedShared()
     var body: some View {
         Group {
-            if #available(iOS 27.1, *), chromeModeRaw == DDChromeMode.duoClassic.rawValue {
+            if #available(iOS 27.1, *), DDChromeMode.isClassicFamily(rawValue: chromeModeRaw) {
                 DYClassicFeedScreen(bridge: shared.bridge, feed: shared.feed)
             } else {
                 DYUpstreamFeedScreen(bridge: shared.bridge, feed: shared.feed)
@@ -3252,6 +3259,17 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     private var mainTab: DYMainTab {
         get { DYMainTab(rawValue: mainTabRaw) ?? .home }
         nonmutating set { mainTabRaw = newValue.rawValue }
+    }
+    /// 截图布局（默认关）：只在经典家族生效。开：顶栏 LIVE 图标 + 只留关注/推荐文字 tab、
+    /// 视频互动改到底部横排、左下改成头像 + 名字 + 红色关注胶囊；导航本身不归它管。
+    @AppStorage(DYClassicToggles.screenshotLayoutKey) private var screenshotLayout = false
+    /// 当前界面模式（经典家族里才到这里）。“竖栏”模式下导航是老版系统竖栏 Dock，
+    /// 底部不留文字栏的空间；“经典”模式下底部留 50pt 文字栏。
+    @AppStorage(DDChromeMode.key) private var chromeModeRaw = DDChromeMode.classic.rawValue
+    private var usesOldDock: Bool { chromeModeRaw == DDChromeMode.duoDock.rawValue }
+    /// 截图布局下顶栏只留现成栏目关注/推荐（直播走左侧 LIVE 图标）；其它情况保持原顺序。
+    private var topBarChannels: [DYTab] {
+        screenshotLayout ? [.follow, .recommend] : DYClassicChannelDrag.order
     }
     @State private var forwardedChat: DYForwardReceipt?
     @State private var visibleVideo: DYAweme?
@@ -3605,7 +3623,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                         .environment(\.duoInlineVideoNavigation, sidePanelOpen || hidesCommentStatus)
                         .environment(\.duoVisibleVideo, $visibleVideo)
                         .environment(\.duoCleanScreen, cleanScreen)
-                        .environment(\.dyClassicBottomBar, hidesVideoChrome || cleanScreen ? 0 : DYClassicBottomBarHeight)
+                        .environment(\.dyClassicBottomBar, hidesVideoChrome || cleanScreen || usesOldDock ? 0 : DYClassicBottomBarHeight)
                         // Non-folding devices use the custom header. An empty native
                         // navigation bar would intercept its taps and cover Search.
                         .toolbarVisibility(liveRoomOpen || !DYDuoMetrics.isDuoHardware ? .hidden : .visible, for: .navigationBar)
@@ -3628,7 +3646,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             mainTab = .messages
         })
         .overlay(alignment: .bottom) {
-            if !DYClassicBarState.shared.hidden.contains(mainTab) {
+            // “竖栏”模式下底部文字栏不渲染（导航在右侧系统竖栏里）；“经典”模式保持原行为。
+            if !usesOldDock, !DYClassicBarState.shared.hidden.contains(mainTab) {
                 DYClassicBottomBarHost(tab: mainTab, unread: noticeUnread, immersive: cleanScreen && mainTab == .home,
                                    onSelect: { target in
                                        mainTab = target
@@ -3960,9 +3979,26 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     }
 
     /// 保留原版频道切换；两侧操作及安全区由系统导航栏管理。
+    /// 截图布局：最左侧加 LIVE 图标按钮（点按进直播频道），文字 tab 只留现成栏目关注/推荐，
+    /// 不加 STEM、不加社区/好友；左右滑切频道仍按原顺序（关注/直播/推荐）走。
     private var topBar: some View {
         HStack(spacing: 0) {
-            ForEach(DYClassicChannelDrag.order, id: \.self) { channel in
+            if screenshotLayout {
+                Button { tapChannel(.live) } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: DYTab.live.symbol)
+                            .font(.system(size: 20, weight: .semibold))
+                        Text("LIVE").font(.caption2.weight(.bold))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                    .accessibilityIdentifier("douyin.channel.live.icon")
+                }
+                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity)
+                .accessibilityLabel("直播")
+            }
+            ForEach(topBarChannels, id: \.self) { channel in
                 Button { tapChannel(channel) } label: {
                     VStack(spacing: 3) {
                         Text(channel.title).font(.headline.weight(tab == channel ? .bold : .medium))
@@ -4658,6 +4694,10 @@ struct DYClassicVideoPage: View {
     @State private var heart = false
     @State private var showShare = false
     @State private var showOptions = false
+    // 截图布局（“经典”家族内）：右侧互动收掉、底部改横排互动行。
+    @AppStorage(DYClassicToggles.screenshotLayoutKey) private var screenshotLayout = false
+    @State private var relatedWords: [String] = []
+    @State private var relatedQuery: String?
     @FocusState private var danmakuFocused: Bool
     @StateObject private var dm = DYDanmakuModel()
     @AppStorage(DYVideoFit.preferenceKey) private var autoFit = true
@@ -4764,7 +4804,7 @@ struct DYClassicVideoPage: View {
             }
         }
         .overlay(alignment: .trailing) {
-            if !cleanScreen && !inlineCommentVisible && !inlineNavigation && (!systemBars || verticalBarEdge == nil || bottomBar > 0) {
+            if !screenshotLayout, !cleanScreen && !inlineCommentVisible && !inlineNavigation && (!systemBars || verticalBarEdge == nil || bottomBar > 0) {
                 let rail = actionCapsule(fg)
                     .modifier(DYRailReservedNudge())
                     .padding(.trailing, actionRailTrailingPadding)
@@ -4783,7 +4823,7 @@ struct DYClassicVideoPage: View {
             }
         }
         .preference(key: DYActiveVideoActionsKey.self,
-                    value: systemBars && isCurrent && !inlineNavigation ? toolbarActions(fg) : nil)
+                    value: systemBars && isCurrent && !inlineNavigation && !screenshotLayout ? toolbarActions(fg) : nil)
         .preference(key: DYTouchpadActionsKey.self,
                     value: isCurrent && !inlineNavigation ? DYTouchpadActions(id: item.id, view: AnyView(actions(fg).padding(.vertical, 8).ddMediaGlassCapsule())) : nil)
         .overlay(alignment: .bottom) {
@@ -4802,6 +4842,15 @@ struct DYClassicVideoPage: View {
         }
         .onAppear { if isCurrent { publishVisible() } }
         .onChange(of: isCurrent) { _, active in if active { publishVisible() } }
+        .task(id: "\(item.id)-\(screenshotLayout)") {
+            guard screenshotLayout, let bridge else { relatedWords = []; return }
+            relatedWords = await bridge.relatedSearch(for: item)
+        }
+        .sheet(isPresented: Binding(get: { relatedQuery != nil }, set: { if !$0 { relatedQuery = nil } })) {
+            if let word = relatedQuery, let bridge {
+                DYRelatedSearchScreen(bridge: bridge, word: word)
+            }
+        }
         .onReceive(followStates) { states in
             followedOverride = states[item.author.secUid ?? ""] ?? states[item.author.uid ?? ""]
         }
@@ -4846,16 +4895,27 @@ struct DYClassicVideoPage: View {
     private func info(_ fg: Color) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             if let product = item.product { DYProductPill(product: product, foreground: fg) }
-            Button(action: onAuthor) {
-                Text("@" + item.author.name).font(.headline.weight(.bold))
-                    .foregroundStyle(fg).lineLimit(1)
+            if screenshotLayout {
+                authorRow(fg)
+            } else {
+                Button(action: onAuthor) {
+                    Text("@" + item.author.name).font(.headline.weight(.bold))
+                        .foregroundStyle(fg).lineLimit(1)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("douyin.author")
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("douyin.author")
             if !item.desc.isEmpty {
                 DYClassicExpandableTitle(text: item.desc, foreground: fg.opacity(0.9),
                                   secondary: fg.opacity(0.7), hashtagNames: item.hashtagNames ?? [],
                                   onExpand: expandVideoCaption.map { open in { open(item) } })
+            }
+            if screenshotLayout, !item.desc.isEmpty {
+                Button("| 查看原内容") { expandVideoCaption?(item) }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(fg.opacity(0.85))
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("douyin.description.expandAll")
             }
             DYWorkMetadataText(item: item, active: isCurrent)
                 .font(.caption2.weight(.regular))
@@ -4867,10 +4927,121 @@ struct DYClassicVideoPage: View {
                     .foregroundStyle(fg.opacity(0.54))
                     .accessibilityIdentifier("douyin.video.music")
             }
+            if screenshotLayout {
+                searchPill(fg)
+                interactionRow(fg)
+                if item.aiDeclaration != nil {
+                    Text("AI 生成")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(fg)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(.white.opacity(0.18), in: Capsule())
+                        .accessibilityIdentifier("douyin.aiGenerated")
+                }
+            }
         }
         .themeShadow(.mediaLabel)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("douyin.video.info")
+    }
+
+    /// 截图布局：左下作者行——圆头像 + @名字 + 红色关注胶囊。
+    private func authorRow(_ fg: Color) -> some View {
+        HStack(spacing: 10) {
+            Button(action: onAuthor) {
+                Group {
+                    if let authorImage {
+                        Image(uiImage: authorImage).resizable().scaledToFill()
+                    } else {
+                        Circle().fill(.white.opacity(0.25))
+                            .overlay(Image(systemName: "person.fill").foregroundStyle(.white.opacity(0.8)))
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("douyin.author")
+            Button(action: onAuthor) {
+                Text("@" + item.author.name).font(.headline.weight(.bold))
+                    .foregroundStyle(fg).lineLimit(1)
+            }
+            .buttonStyle(.plain)
+            if !authorFollowed {
+                Button {
+                    guard !boost.blocksTap else { return }
+                    Task { await followAuthor() }
+                } label: {
+                    Text("关注")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(theme.status.danger.color(for: scheme), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(followBusy)
+                .accessibilityLabel("关注 " + item.author.name)
+                .accessibilityIdentifier("douyin.author.followCapsule")
+            }
+        }
+    }
+
+    /// 截图布局：相关搜索 pill（无推荐词时不显示），点开相关搜索页。
+    private func searchPill(_ fg: Color) -> some View {
+        Group {
+            if let word = relatedWords.first {
+                Button { relatedQuery = word } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                        Text("搜索 · \(word)").lineLimit(1)
+                        Spacer(minLength: 8)
+                        Text("查看更多 >")
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(fg)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(.white.opacity(0.15), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("douyin.relatedSearch.pill")
+            }
+        }
+    }
+
+    /// 截图布局：底部横排互动行（点赞 / 评论 / 收藏 / 分享），复用右侧胶囊同一批回调；
+    /// 收藏用书签图标，不用星星。
+    private func interactionRow(_ fg: Color) -> some View {
+        HStack(spacing: 28) {
+            rowItem(icon: liked ? "heart.fill" : "heart",
+                    text: DYFormat.count(item.stats.digg + (liked ? 1 : 0)),
+                    tint: liked ? theme.status.danger.color(for: scheme) : fg,
+                    id: "douyin.like", action: onLike)
+            rowItem(icon: "ellipsis.bubble", text: DYFormat.count(item.stats.comment),
+                    tint: fg, id: "douyin.comments", action: onComments)
+            rowItem(icon: collected ? "bookmark.fill" : "bookmark",
+                    text: DYFormat.count(item.stats.collect + (collected ? 1 : 0)),
+                    tint: collected ? theme.status.warning.color(for: scheme) : fg,
+                    id: "douyin.collect", action: onCollect)
+            rowItem(icon: "arrowshape.turn.up.right", text: DYFormat.count(item.stats.share),
+                    tint: fg, id: "douyin.share", action: { showShare = true })
+        }
+        .padding(.top, 6)
+    }
+
+    private func rowItem(icon: String, text: String, tint: Color, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: { if !boost.blocksTap { action() } }) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 20, weight: .regular, design: .rounded))
+                if !text.isEmpty {
+                    Text(text).font(.subheadline.weight(.semibold)).monospacedDigit().lineLimit(1)
+                }
+            }
+            .foregroundStyle(tint)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
     }
 
     private var authorButton: some View {
