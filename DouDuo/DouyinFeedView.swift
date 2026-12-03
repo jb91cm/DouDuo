@@ -4720,10 +4720,14 @@ struct DYClassicVideoPage: View {
             || (!DYDuoMetrics.isDuoHardware && vSize == .regular))
     }
     private var railWidth: CGFloat { hSize == .compact ? 50 : 54 }
-    /// 竖屏（折叠/窄屏）判断：和 layoutRoot 的 playAreaIsWide 同源——都由窗口宽高比 +
-    /// 折叠状态决定；折叠竖屏时水平尺寸类是 compact，展开后是 regular
-    ///（topBarLeftShift 也是这么区分折叠/展开的）。截图布局只在竖屏时走右侧竖栏。
-    private var isNarrowScreen: Bool { hSize == .compact }
+    /// 展开竖屏判断：Duo 铰链打开（未折叠）且竖向尺寸类是 regular（竖屏）。
+    /// 折叠竖屏（铰链合上）保持原来那样——底部横排；
+    /// 展开横屏（vSize compact）也走底部横排；只有展开竖屏走右侧竖栏。
+    ///（用户 2026-12-04 纠正：竖栏是展开竖屏的，折叠竖屏不动。之前用 hSize == .compact
+    /// 判竖屏是反的——折叠竖屏才是 compact，展开竖屏是 regular。）
+    private var isUnfoldedPortrait: Bool {
+        DYDuoMetrics.isDuoHardware && !hingeClosed && vSize == .regular
+    }
     /// 截图布局底部行居中要扣掉的右侧 Dock 列宽：运行时量到的系统列宽，
     /// 不是写死的数——窗口安全区（折叠/展开会变）和布局 rail 宽取大者，
     /// 口径和 contentInsets.trailing 保持一致；没有竖栏时为 0。
@@ -4930,9 +4934,9 @@ struct DYClassicVideoPage: View {
             // 底部再往下 8pt：用户截图实测这排中心 y≈928/1000，TikTok 展开参考图
             // y≈938/1000，相差约 10/1000，屏幕高约 791pt → 约 8pt；只挪这一排，
             // 进度条和作者信息块不动（screenshotRowLift / mediaBottomInset 不改）。
-            // 展开/宽屏才走底部横排；竖屏（折叠/窄屏）时底部横排不显示，
+            // 折叠竖屏和展开横屏走底部横排；展开竖屏时底部横排不显示，
             // 改走右侧竖栏（下面 .overlay 里）。
-            if screenshotLayout && !isNarrowScreen && !cleanScreen && !inlineCommentVisible {
+            if screenshotLayout && !isUnfoldedPortrait && !cleanScreen && !inlineCommentVisible {
                 interactionRow(fg)
                     .frame(maxWidth: bottomBar > 0 ? 560 : .infinity, alignment: .center)
                     .padding(.horizontal, chromeSidePadding)
@@ -4944,10 +4948,10 @@ struct DYClassicVideoPage: View {
             }
         }
         .overlay(alignment: .trailing) {
-            // 右侧竖栏：非截图布局一直显示；截图布局只在竖屏时显示
-            //（展开时底部横排已占了互动入口，右栏不重复出现）。
-            if (!screenshotLayout || isNarrowScreen), !cleanScreen && !inlineCommentVisible && !inlineNavigation && (!systemBars || verticalBarEdge == nil || bottomBar > 0) {
-                // 截图布局竖屏时用手绘矢量图标的右栏；其他情况保持原来的胶囊右栏不动。
+            // 右侧竖栏：非截图布局一直显示；截图布局只在展开竖屏时显示
+            //（其他时候底部横排已占了互动入口，右栏不重复出现）。
+            if (!screenshotLayout || isUnfoldedPortrait), !cleanScreen && !inlineCommentVisible && !inlineNavigation && (!systemBars || verticalBarEdge == nil || bottomBar > 0) {
+                // 截图布局展开竖屏时用 TikTok 原版图标的右栏；其他情况保持原来的胶囊右栏不动。
                 let rail = (screenshotLayout ? screenshotPortraitCapsule(fg) : actionCapsule(fg))
                     .modifier(DYRailReservedNudge())
                     .padding(.trailing, actionRailTrailingPadding)
