@@ -101,6 +101,36 @@ enum DYClassicToggles {
     static let screenshotLayoutKey = "douyin_screenshot_layout_v1"
 }
 
+/// 截图布局底部互动行那层液态玻璃的染色：设置 → 界面 → 液态玻璃颜色里可自定义，
+/// 默认黑色半透明（TikTok 那个深色玻璃底）。
+enum DYGlassTint {
+    static let key = "douyin_glass_tint_hex_v1"
+    static let defaultHex = "000000"
+    /// 染色不透明度：半透明就是 0.45；换颜色也保持这个透明度。
+    static let opacity: CGFloat = 0.45
+    static func color(hex: String) -> Color { Color(hex: hex) ?? .black }
+}
+
+extension Color {
+    /// 6 位十六进制（"000000" 或 "#000000"），非法返回 nil。
+    init?(hex: String) {
+        var h = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        if h.hasPrefix("#") { h.removeFirst() }
+        guard h.count == 6, let v = UInt64(h, radix: 16) else { return nil }
+        self.init(red: Double((v >> 16) & 0xff) / 255,
+                  green: Double((v >> 8) & 0xff) / 255,
+                  blue: Double(v & 0xff) / 255)
+    }
+
+    /// 转 6 位十六进制（不含 #），ColorPicker 存回 AppStorage 用。
+    var hexString: String {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        guard UIColor(self).getRed(&r, green: &g, blue: &b, alpha: &a) else { return "000000" }
+        return String(format: "%02X%02X%02X",
+                      Int((r * 255).rounded()), Int((g * 255).rounded()), Int((b * 255).rounded()))
+    }
+}
+
 /// Let the system compress tabs before video actions when its shared vertical
 /// column runs out of room. The expanded selector remains a native TabView.
 struct DYSystemTabBar: ViewModifier {

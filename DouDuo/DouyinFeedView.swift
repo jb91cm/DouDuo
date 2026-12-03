@@ -4756,6 +4756,8 @@ struct DYClassicVideoPage: View {
     @State private var showOptions = false
     // 截图布局（“经典”家族内）：右侧互动收掉、底部改横排互动行。
     @AppStorage(DYClassicToggles.screenshotLayoutKey) private var screenshotLayout = false
+    /// 底部互动行那层液态玻璃的染色，设置 → 界面 → 液态玻璃颜色里改，默认黑色半透明。
+    @AppStorage(DYGlassTint.key) private var glassTintHex = DYGlassTint.defaultHex
     @State private var relatedWords: [String] = []
     @State private var relatedQuery: String?
     @FocusState private var danmakuFocused: Bool
@@ -5084,6 +5086,8 @@ struct DYClassicVideoPage: View {
     /// 注意：右侧竖胶囊里的收藏是星星（其它模式共用，别动）；这一行才用书签。
     /// 这一行单独贴底、居中（TikTok 展开布局那样），不在 info() 里；进度条 + 信息块
     /// 靠 mediaBottomInset 里的 screenshotRowLift 整块抬高避开它。
+    /// 底衬是染成半透明黑的液态玻璃（TikTok 那个深色玻璃底），亮视频上也看得清。
+    /// 颜色可以在设置 → 界面 → 液态玻璃颜色里自己改，默认黑色。
     private func interactionRow(_ fg: Color) -> some View {
         HStack(spacing: 28) {
             rowItem(imageName: "TikTokShareIcon", imageSize: CGSize(width: 32, height: 31),
@@ -5101,6 +5105,8 @@ struct DYClassicVideoPage: View {
                     tint: liked ? theme.status.danger.color(for: scheme) : fg,
                     id: "douyin.like", action: onLike)
         }
+        .padding(.horizontal, 22).padding(.vertical, 12)
+        .dyPanelGlass(in: .capsule, tint: DYGlassTint.color(hex: glassTintHex).opacity(DYGlassTint.opacity))
         .frame(maxWidth: .infinity, alignment: .center)
     }
 

@@ -890,9 +890,15 @@ extension View {
         if #available(iOS 27.1, *) { self.toolbarVerticalBehavior(.disabled) }
         else { self }
     }
-    @ViewBuilder func dyPanelGlass<S: Shape>(in shape: S) -> some View {
-        if #available(iOS 26.0, *) { self.glassEffect(.regular, in: shape) }
-        else { self.background(.ultraThinMaterial, in: shape) }
+    @ViewBuilder func dyPanelGlass<S: Shape>(in shape: S, tint: Color? = nil) -> some View {
+        if #available(iOS 26.0, *) {
+            // 液态玻璃可以染色：.tint() 给玻璃染上颜色，TikTok 那种半透明黑就是
+            // .regular.tint(.black.opacity(0.45))；不传 tint 就是原版无色玻璃。
+            if let tint { self.glassEffect(.regular.tint(tint), in: shape) }
+            else { self.glassEffect(.regular, in: shape) }
+        } else if let tint {
+            self.background(tint, in: shape)
+        } else { self.background(.ultraThinMaterial, in: shape) }
     }
 }
 

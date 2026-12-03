@@ -14,6 +14,7 @@ struct DYSettingsScreen: View {
     @AppStorage(DDAppearance.key) private var appearance = DDAppearance.dark.rawValue
     @AppStorage(DDChromeMode.key) private var chromeMode = DDChromeMode.classic.rawValue
     @AppStorage(DYClassicToggles.screenshotLayoutKey) private var screenshotLayout = false
+    @AppStorage(DYGlassTint.key) private var glassTintHex = DYGlassTint.defaultHex
     @AppStorage(DYVideoAmbient.key) private var ambientLevel = DYVideoAmbient.defaultLevel
     @AppStorage(DYAutoPiP.storageKey) private var autoPiP = false
     @AppStorage(DYLaunchMute.key) private var launchMuted = false
@@ -34,6 +35,11 @@ struct DYSettingsScreen: View {
     private var accent: Color { theme.accent.color(for: scheme) }
     private var ambientOn: Binding<Bool> {
         Binding(get: { ambientLevel > 0 }, set: { ambientLevel = $0 ? DYVideoAmbient.onLevel : 0 })
+    }
+    /// 液态玻璃颜色选择器：颜色存在 AppStorage（十六进制），取色器和底部那排玻璃共用它。
+    private var glassTintBinding: Binding<Color> {
+        Binding(get: { DYGlassTint.color(hex: glassTintHex) },
+                set: { glassTintHex = $0.hexString })
     }
 
     var body: some View {
@@ -62,6 +68,18 @@ struct DYSettingsScreen: View {
                     DDSettingRow(icon: "rectangle.bottomthird.inset.filled", tint: .pink, title: "截图布局", subtitle: "只在经典 / 竖栏模式下生效：顶栏只留关注和推荐，互动改到底部横排") {
                         Toggle("截图布局", isOn: $screenshotLayout).labelsHidden().tint(accent)
                             .accessibilityIdentifier("settings.screenshotLayout")
+                    }
+                    DDSettingRow(icon: "paintpalette.fill", tint: .purple, title: "液态玻璃颜色", subtitle: "截图布局底部那排按钮的玻璃底色，默认黑色半透明") {
+                        HStack(spacing: 10) {
+                            ColorPicker("液态玻璃颜色", selection: glassTintBinding, supportsOpacity: false)
+                                .labelsHidden()
+                                .disabled(!screenshotLayout)
+                                .accessibilityIdentifier("settings.glassTint")
+                            Button("默认") { glassTintHex = DYGlassTint.defaultHex }
+                                .font(.subheadline)
+                                .disabled(!screenshotLayout)
+                                .accessibilityIdentifier("settings.glassTint.reset")
+                        }
                     }
                 } header: { Text("界面") }
 
