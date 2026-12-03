@@ -2,10 +2,12 @@ import SwiftUI
 import UIKit
 
 /// Declaration order is also the system vertical tab bar's order.
+/// + 不是页面，只是个按钮：它永远不会被写进持久化（选它时直接开设置，mainTab 不变），
+/// 但为了能放进 TabView 的 Dock 仍需一个 Tab 值；mainTab 的 get 会把万一存下来的 + 兜底成首页。
 enum DYMainTab: String, CaseIterable, Hashable {
     /// 当前大页的持久化键（重启恢复要和代码状态一致）
     static let storageKey = "duoduomain_tab_v1"
-    case mine = "我的", messages = "消息", home = "首页"
+    case home = "首页", following = "关注", plus = "发布", messages = "消息", mine = "我的"
 }
 
 /// Reject Home reselection at the native tab controller, before the system
@@ -208,7 +210,8 @@ struct DYClassicBottomBar<More: View>: View {
     @Environment(\.appTheme) private var theme
     @Environment(\.colorScheme) private var scheme
 
-    private var overVideo: Bool { tab == .home }
+    /// 关注页和首页一样是视频页（从竖栏切到经典后也可能停在关注）：底部栏保持透明。
+    private var overVideo: Bool { tab == .home || tab == .following }
     private var ink: Color { overVideo ? .white : Color.primary }
 
     var body: some View {

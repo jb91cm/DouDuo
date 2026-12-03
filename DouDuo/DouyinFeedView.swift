@@ -3257,9 +3257,12 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     /// 于是停在信息页、外面的视频却在播。现在两边共用这一个值。
     @AppStorage(DYMainTab.storageKey) private var mainTabRaw = DYMainTab.home.rawValue
     private var mainTab: DYMainTab {
-        get { DYMainTab(rawValue: mainTabRaw) ?? .home }
+        // + 只是 Dock 里的按钮，不是一个页面：万一它被存下来了，兜底成首页。
+        get { let t = DYMainTab(rawValue: mainTabRaw) ?? .home; return t == .plus ? .home : t }
         nonmutating set { mainTabRaw = newValue.rawValue }
     }
+    /// 首页 / 关注都是视频页（视频在播、底部栏透明）；消息 / 我的不是。
+    private var mainTabShowsFeed: Bool { mainTab == .home || mainTab == .following }
     /// 截图布局（默认关）：只在经典家族生效。开：顶栏 LIVE 图标 + 只留关注/推荐文字 tab、
     /// 视频互动改到底部横排、左下改成头像 + 名字 + 红色关注胶囊；导航本身不归它管。
     @AppStorage(DYClassicToggles.screenshotLayoutKey) private var screenshotLayout = false
@@ -3592,9 +3595,76 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         .modifier(DDReleaseNotesModifier())
     }
 
+    /// TabView 的选中回调：+ 不是页面，点它只打开设置（复用本页已有的设置 sheet），
+    /// 不切换页签、不写持久化，视频也不暂停。
+    private func selectMainTab(_ target: DYMainTab) {
+        if target == .plus { showSettings = true; return }
+        mainTab = target
+    }
+
+    /// 首页 / 关注共用同一套视频流容器（同一个 feed、同一个播放器池，不另起数据模型），
+    /// 区别只在频道：首页 = 推荐，关注 = 关注流；切页签时由 onChange(mainTab) 同步频道。
+    /// 注意：两个页签各挂一份容器（TabView 懒加载，访问后常驻），播放入口由 DDPlayback
+    /// 和预热池统一管，真机要重点验证首页↔关注来回切有没有重音 / 黑屏。
+    @ViewBuilder
+    private func feedTab(owner: DYMainTab) -> some View {
+        NavigationStack {
+            layoutRoot
+                .background {
+                    if owner == .home {
+                        DYHomeReselectionGuard(onDoubleTap: { tapChannel(.recommend) }).allowsHitTesting(false)
+                    }
+                }
+                .ignoresSafeArea(.container, edges: presentsLandscapeComments ? [.top, .horizontal]
+                                 : hidesCommentStatus ? .horizontal : [])
+                .coordinateSpace(.named("douduo.feed"))
+                .environment(\.duoSystemBars, true)
+                .environment(\.duoInlineVideoNavigation, sidePanelOpen || hidesCommentStatus)
+                .environment(\.duoVisibleVideo, $visibleVideo)
+                .environment(\.duoCleanScreen, cleanScreen)
+                .environment(\.dyClassicBottomBar, hidesVideoChrome || cleanScreen || usesOldDock ? 0 : DYClassicBottomBarHeight)
+                // Non-folding devices use the custom header. An empty native
+                // navigation bar would intercept its taps and cover Search.
+                .toolbarVisibility(liveRoomOpen || !DYDuoMetrics.isDuoHardware ? .hidden : .visible, for: .navigationBar)
+                .toolbarBackgroundVisibility(.hidden, for: .navigationBar, .bottomBar)
+                .toolbarColorScheme(.dark, for: .navigationBar, .bottomBar)
+                .toolbarMinimizationBehavior(.never, for: .navigationBar)
+                .scrollEdgeEffectHidden(true, for: .all)
+                // Hide the underlying native selector for compact
+                // sheets too, so dismissing comments does not restore
+                // a previously expanded tab picker over the video rail.
+                .modifier(DYSystemTabBar(hidden: hidesVideoChrome, owner: owner))
+                .modifier(DYCommentBarPolicy(hidesStatus: hidesCommentStatus,
+                                             usesHorizontalStatus: horizontalCommentStatus))
+        }
+        .tint(nil)
+    }
+
     private var systemTabs: some View {
-        TabView(selection: Binding(get: { mainTab }, set: { mainTab = $0 })) {
-            Tab("我的", systemImage: "person.crop.circle", value: DYMainTab.mine) {
+        TabView(selection: Binding(get: { mainTab }, set: { selectMainTab($0) })) {
+            // 竖栏 Dock 从上到下：首页 / 关注 / + / 消息 / 我的。图标按 TikTok 那张图：
+            // 实心房子、双人轮廓、+ 用抠出来的图片资源（不是 SF Symbol）、单气泡轮廓、单人轮廓。
+            // 顺序就是声明顺序（系统竖栏按声明顺序排），不要用绝对坐标排。
+            Tab("首页", systemImage: "house.fill", value: DYMainTab.home) {
+                feedTab(owner: .home)
+            }
+            Tab("关注", systemImage: "person.2", value: DYMainTab.following) {
+                feedTab(owner: .following)
+            }
+            // + 不是页面：Tab 的内容永远不会显示（selectMainTab 拦住，mainTab 不变），
+            // 只是借 Dock 的正常排列占一个位子；点它打开设置。
+            Tab("发布", image: "DouDuoPlusIcon", value: DYMainTab.plus) {
+                EmptyView()
+            }
+            Tab("消息", systemImage: "message", value: DYMainTab.messages) {
+                DYMessagesScreen(bridge: bridge, onMine: { mainTab = .mine }, onWeb: { url in
+                    mainTab = .home
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { web = DYWebTarget(url: url) }
+                }, forwardedShare: forwardedChat)
+                .tint(nil)
+            }
+            .badge(noticeUnread)
+            Tab("我的", systemImage: "person", value: DYMainTab.mine) {
                 DYMineScreen(bridge: bridge,
                              onLogin: { reloadAfterLogin() },
                              onAuthor: { item in
@@ -3603,42 +3673,6 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                              },
                              onMessages: { mainTab = .messages })
                     .tint(nil)
-            }
-            Tab("消息", systemImage: "bubble.left.and.bubble.right", value: DYMainTab.messages) {
-                DYMessagesScreen(bridge: bridge, onMine: { mainTab = .mine }, onWeb: { url in
-                    mainTab = .home
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { web = DYWebTarget(url: url) }
-                }, forwardedShare: forwardedChat)
-                .tint(nil)
-            }
-            .badge(noticeUnread)
-            Tab("首页", systemImage: "house", value: DYMainTab.home) {
-                NavigationStack {
-                    layoutRoot
-                        .background { DYHomeReselectionGuard(onDoubleTap: { tapChannel(.recommend) }).allowsHitTesting(false) }
-                        .ignoresSafeArea(.container, edges: presentsLandscapeComments ? [.top, .horizontal]
-                                         : hidesCommentStatus ? .horizontal : [])
-                        .coordinateSpace(.named("douduo.feed"))
-                        .environment(\.duoSystemBars, true)
-                        .environment(\.duoInlineVideoNavigation, sidePanelOpen || hidesCommentStatus)
-                        .environment(\.duoVisibleVideo, $visibleVideo)
-                        .environment(\.duoCleanScreen, cleanScreen)
-                        .environment(\.dyClassicBottomBar, hidesVideoChrome || cleanScreen || usesOldDock ? 0 : DYClassicBottomBarHeight)
-                        // Non-folding devices use the custom header. An empty native
-                        // navigation bar would intercept its taps and cover Search.
-                        .toolbarVisibility(liveRoomOpen || !DYDuoMetrics.isDuoHardware ? .hidden : .visible, for: .navigationBar)
-                        .toolbarBackgroundVisibility(.hidden, for: .navigationBar, .bottomBar)
-                        .toolbarColorScheme(.dark, for: .navigationBar, .bottomBar)
-                        .toolbarMinimizationBehavior(.never, for: .navigationBar)
-                        .scrollEdgeEffectHidden(true, for: .all)
-                        // Hide the underlying native selector for compact
-                        // sheets too, so dismissing comments does not restore
-                        // a previously expanded tab picker over the video rail.
-                        .modifier(DYSystemTabBar(hidden: hidesVideoChrome, owner: .home))
-                        .modifier(DYCommentBarPolicy(hidesStatus: hidesCommentStatus,
-                                                     usesHorizontalStatus: horizontalCommentStatus))
-                }
-                .tint(nil)
             }
         }
         .environment(\.dyForwardOpenChat, { receipt in
@@ -3661,17 +3695,36 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         // Only the tab selector inherits this accent. Every tab restores the
         // existing default tint; explicitly styled buttons keep their colors.
         .tint(theme.accent.color(for: scheme))
-        .toolbarColorScheme(mainTab == .home ? .dark : nil, for: .tabBar)
+        .toolbarColorScheme(mainTabShowsFeed ? .dark : nil, for: .tabBar)
         // The tab container owns the system status bar when the toolbar axis changes.
-        .dyCommentStatusVisibility(hidden: mainTab == .home && hidesCommentStatus)
+        .dyCommentStatusVisibility(hidden: mainTabShowsFeed && hidesCommentStatus)
         .onChange(of: mainTab) { old, selected in
             saveSession()
-            if selected != .home { DDPlayback.shared.pauseAll(reason: .cover) }
-            else if old != .home { DDPlayback.shared.releaseCover() }   // 回首页要成对释放，否则一直算「被遮住」
+            // 页签和频道一一对应：首页 = 推荐，关注 = 关注流；消息 / 我的不碰频道。
+            if selected == .following { selectTab(.follow) }
+            else if selected == .home { selectTab(.recommend) }
+            if !mainTabShowsFeed { DDPlayback.shared.pauseAll(reason: .cover) }
+            else if old != .home && old != .following { DDPlayback.shared.releaseCover() }   // 回视频页要成对释放，否则一直算「被遮住」
+        }
+        // 频道反向同步：只在竖栏模式（Dock 可见时）——顶栏切关注 / 推荐、左右滑切频道时，
+        // Dock 的选中态跟着走；经典模式没有 Dock，mainTab 留在首页不动。
+        .onChange(of: tab) { _, channel in
+            guard usesOldDock else { return }
+            if channel == .follow, mainTab != .following { mainTab = .following }
+            else if channel == .recommend, mainTab == .following { mainTab = .home }
+        }
+        // 经典↔竖栏切换时对齐一次：竖栏里 Dock 选中态要和当前频道一致。
+        .onChange(of: usesOldDock) { _, dock in
+            guard dock else { return }
+            if tab == .follow, mainTab == .home { mainTab = .following }
+            else if tab == .recommend, mainTab == .following { mainTab = .home }
         }
         .task {
-            // 重启恢复：直接落在消息/我的/直播页时，外层视频必须保持暂停（只做一次，避免重复计数）
-            if mainTab != .home, !restoredTabPauseApplied {
+            // 重启恢复：落在关注页时把频道切到关注流（mainTab 持久化了，频道没有）；
+            // 直接落在消息 / 我的页时，外层视频必须保持暂停（只做一次，避免重复计数）。
+            if mainTab == .following {
+                selectTab(.follow)
+            } else if !mainTabShowsFeed, !restoredTabPauseApplied {
                 restoredTabPauseApplied = true
                 DDPlayback.shared.pauseAll(reason: .cover)
             }
@@ -5008,8 +5061,12 @@ struct DYClassicVideoPage: View {
         }
     }
 
-    /// 截图布局：底部横排互动行（点赞 / 评论 / 收藏 / 分享），复用右侧胶囊同一批回调；
-    /// 收藏用书签图标，不用星星。
+    /// 截图布局：底部横排互动行（点赞 / 评论 / 收藏 / 分享），就是右侧胶囊那四个控件
+    /// （actions.like / .comments / .collect / .share）移到下面横排：同一批回调、同一个数量，
+    /// 图标也沿用同一套 SF Symbol（爱心、带点气泡、书签、弯箭头），分享按 TikTok 样式用实心。
+    /// 注意：右侧竖胶囊里的收藏是星星（其它模式共用，别动）；这一行才用书签。
+    /// 截图布局：底部横排互动行——TikTok 展开布局里这四个按钮是居中在底部一排的
+    ///（图标 + 数字并排），不是靠左贴在文案下面，所以用整宽居中。
     private func interactionRow(_ fg: Color) -> some View {
         HStack(spacing: 28) {
             rowItem(icon: liked ? "heart.fill" : "heart",
@@ -5022,10 +5079,13 @@ struct DYClassicVideoPage: View {
                     text: DYFormat.count(item.stats.collect + (collected ? 1 : 0)),
                     tint: collected ? theme.status.warning.color(for: scheme) : fg,
                     id: "douyin.collect", action: onCollect)
-            rowItem(icon: "arrowshape.turn.up.right", text: DYFormat.count(item.stats.share),
+            rowItem(icon: "arrowshape.turn.up.right.fill", text: DYFormat.count(item.stats.share),
                     tint: fg, id: "douyin.share", action: { showShare = true })
         }
-        .padding(.top, 6)
+        // 作者信息块（@名字 / 文案 / 日期地点 / 音乐行）与这一行的空隙：约一个互动行高度，
+        // 展开 / 合上 / 竖屏都靠这段流式间距，不用绝对坐标。
+        .padding(.top, 20)
+        .frame(maxWidth: .infinity, alignment: .center)
     }
 
     private func rowItem(icon: String, text: String, tint: Color, id: String, action: @escaping () -> Void) -> some View {
