@@ -1,7 +1,7 @@
 workflows:
   doudou-ios-unsigned:
     name: DouDuo iOS Unsigned
-    instance_type: mac_mini_m4
+    instance_type: mac_mini_m2
     environment:
       xcode: 27.1
     scripts:
