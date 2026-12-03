@@ -5084,18 +5084,18 @@ struct DYClassicVideoPage: View {
     /// 靠 mediaBottomInset 里的 screenshotRowLift 整块抬高避开它。
     private func interactionRow(_ fg: Color) -> some View {
         HStack(spacing: 28) {
-            rowItem(icon: liked ? "heart.fill" : "heart",
-                    text: DYFormat.count(item.stats.digg + (liked ? 1 : 0)),
-                    tint: liked ? theme.status.danger.color(for: scheme) : fg,
-                    id: "douyin.like", action: onLike)
-            rowItem(icon: "ellipsis.bubble", text: DYFormat.count(item.stats.comment),
-                    tint: fg, id: "douyin.comments", action: onComments)
+            rowItem(icon: "arrowshape.turn.up.right.fill", text: DYFormat.count(item.stats.share),
+                    tint: fg, id: "douyin.share", action: { showShare = true })
             rowItem(icon: collected ? "bookmark.fill" : "bookmark",
                     text: DYFormat.count(item.stats.collect + (collected ? 1 : 0)),
                     tint: collected ? theme.status.warning.color(for: scheme) : fg,
                     id: "douyin.collect", action: onCollect)
-            rowItem(icon: "arrowshape.turn.up.right.fill", text: DYFormat.count(item.stats.share),
-                    tint: fg, id: "douyin.share", action: { showShare = true })
+            rowItem(icon: "ellipsis.bubble", text: DYFormat.count(item.stats.comment),
+                    tint: fg, id: "douyin.comments", action: onComments)
+            rowItem(icon: liked ? "heart.fill" : "heart",
+                    text: DYFormat.count(item.stats.digg + (liked ? 1 : 0)),
+                    tint: liked ? theme.status.danger.color(for: scheme) : fg,
+                    id: "douyin.like", action: onLike)
         }
         .frame(maxWidth: .infinity, alignment: .center)
     }
