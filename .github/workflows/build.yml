@@ -1,0 +1,108 @@
+# DouDuo — GitHub Actions 编译（未签名 IPA）
+#
+# 草稿文件，未放进仓库、未推送、未触发过任何 Action。
+# 正式使用时，把本文件放进 fork 后的仓库：
+#   jb91cm/DouDuo/.github/workflows/build.yml
+# 再 push 到 main 分支（或在 Actions 页点 Run workflow 手动触发）。
+#
+# 关键事实（2026-12-03 核实）：
+# - 工程：DouDuo.xcodeproj 已入库，不用跑 xcodegen；scheme 是 DouDuo，
+#   配置 Release，bundle id me.rrmm.douduo，版本 2.0.7（build 140），
+#   最低 iOS 26.0，经典布局要 iOS 27.1+。
+# - 必须用 runs-on: xcode-27，不要用 macos-26：
+#   macos-26 镜像默认 Xcode 是 26.6，里面没有 Xcode 27；
+#   xcode-27 是 GitHub 官方的 Xcode 27 专用镜像，2026-10-15 已 GA，
+#   arm64 only，里面有 Xcode 27.0 / 27.1 / 27.2，默认版本随镜像版本变，
+#   所以下面显式选 Xcode 27.1，选不到就直接失败，不静默用错版本。
+# - VLCKit 二进制（约 1 GB）不在 git 里（.gitignore 排除），
+#   编译前必须跑 scripts/fetch-vlckit.sh 下载并校验 SHA256，
+#   否则 SPM 解析 VLCKitSPM 会失败。
+# - 不跑模拟器测试：xcode-27 镜像里 iOS 27.1 模拟器只有 iPhone Duo，
+#   其它机型目的地会报错；本工作流只做真机（generic/platform=iOS）编译。
+# - 产物是未签名 IPA，和上游 Releases 发的未签名 IPA 同一种东西，
+#   装机仍需用户自己用 OneDuo（免费 Apple ID）或全能签 + 证书签名。
+
+name: Build DouDuo (unsigned IPA)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+concurrency:
+  group: build-douduo-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: xcode-27
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 27.1
+        run: |
+          ls /Applications/ | grep -i '^Xcode' || true
+          sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
+          xcodebuild -version
+          # 必须确认是 27.1：默认版本随镜像更新会变，选不到就失败，别静默用错版
+          xcodebuild -version | head -n 1 | grep -q '^Xcode 27\.1' || {
+            echo "::error::Xcode 27.1 not found at /Applications/Xcode_27.1.app"
+            exit 1
+          }
+
+      - name: Restore VLCKit cache
+        id: vlckit-cache
+        uses: actions/cache@v4
+        with:
+          path: Vendor/VLCKit/VLCKit-all.xcframework
+          # fetch-vlckit.sh 里写死了 MobileVLCKit 3.6.0 + SHA256，脚本变了就换 key
+          key: vlckit-3.6.0-${{ hashFiles('scripts/fetch-vlckit.sh') }}
+
+      - name: Fetch VLCKit (~1 GB, skipped if cached)
+        if: steps.vlckit-cache.outputs.cache-hit != 'true'
+        run: ./scripts/fetch-vlckit.sh
+
+      - name: Build (device, unsigned)
+        run: |
+          xcodebuild \
+            -project DouDuo.xcodeproj \
+            -scheme DouDuo \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/dd \
+            build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY= \
+            CODE_SIGNING_REQUIRED=NO
+
+      - name: Check .app
+        run: |
+          ls -lh build/dd/Build/Products/Release-iphoneos/DouDuo.app
+          /usr/libexec/PlistBuddy -c 'Print :DTPlatformName' build/dd/Build/Products/Release-iphoneos/DouDuo.app/Info.plist
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/dd/Build/Products/Release-iphoneos/DouDuo.app/Info.plist
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' build/dd/Build/Products/Release-iphoneos/DouDuo.app/Info.plist
+
+      - name: Package unsigned IPA
+        # 脚本要求必须是 iPhoneOS 真机 .app（会拒绝模拟器产物）；
+        # 它会瘦身到 arm64、去掉签名和 embedded.mobileprovision，
+        # 生成 DouDuo-2.0.7-build140-unsigned.ipa + .sha256（名字从 Info.plist 取，
+        # 版本变了名字跟着变，下面上传时不要写死文件名）。
+        run: |
+          python3 scripts/package_unsigned.py \
+            build/dd/Build/Products/Release-iphoneos/DouDuo.app \
+            out
+          ls -lh out/
+          cat out/*.sha256
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: douduo-unsigned-ipa
+          path: out/
+          retention-days: 30
+          if-no-files-found: error
