@@ -3761,6 +3761,32 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             .foregroundStyle(selected ? .white : .gray)
     }
 
+    /// 竖栏 Dock 加号：见下面 Tab(value: DYMainTab.plus) 的注释——系统竖栏按图片原始尺寸
+    /// 渲染 Tab label，label 上的 .frame 缩不动，只能让图本身变小。运行时把原图缩到
+    /// 43×28pt（跟其它页签同高，宽高比不变），静态缓存一份；素材 PNG 本身不动。
+    /// 失败时回落到原来的 .frame 写法（至少在普通布局里是小的）。
+    private static let plusIconSmall: UIImage? = {
+        guard let source = UIImage(named: "DouDuoPlusIcon") else { return nil }
+        let size = CGSize(width: 43, height: 28)
+        return UIGraphicsImageRenderer(size: size).image { _ in
+            source.draw(in: CGRect(origin: .zero, size: size))
+        }.withRenderingMode(.original)
+    }()
+
+    private var plusTabIcon: some View {
+        Group {
+            if let image = Self.plusIconSmall {
+                Image(uiImage: image)
+            } else {
+                Image("DouDuoPlusIcon")
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 43, height: 28)
+            }
+        }
+        .accessibilityLabel("发布")
+    }
+
     private var systemTabs: some View {
         TabView(selection: Binding(get: { mainTab }, set: { selectMainTab($0) })) {
             // 竖栏 Dock 从上到下：首页 / 关注 / + / 消息 / 我的。四个页签用 TikTok 原版
@@ -3787,16 +3813,19 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             // + 不是页面：Tab 的内容永远不会显示（selectMainTab 拦住，mainTab 不变），
             // 只是借 Dock 的正常排列占一个位子；点它打开设置。
             // TikTok 原版 btn_home_add：75×49pt 横向长方形，original 渲染，按宽高比
-            // 显示，不要压成正方形；用户 2026-12-04 说加号太宽，改成跟其它页签
-            // 一样高（28pt），宽按比例 43pt，比原来 75×49 窄一圈。
+            // 显示，不要压成正方形。
+            // 根因（用户 2026-12-04 真机 #12：954c1d9 把 .frame 改成 43×28 后加号还是很大）：
+            // 系统竖栏 TabView 按图片原始尺寸渲染 Tab label，label 上的 .frame 不生效——
+            // 其它页签看着正常只是因为它们的图原始就是 28×28pt（.frame(28,28) 等于没改），
+            // 加号原始 75×49pt，.frame 缩不到它。证据：全部 TikTok*Icon 的 @2x/@3x 都是
+            // 56/84px（=28pt），只有 DouDuoPlusIcon 是 150×98/225×147px（=75×49pt），
+            // 且全仓库只有这一处渲染加号。所以改用 plusTabIcon：运行时把图缩到 43×28pt，
+            // label 的 intrinsic size 本身就是 43×28，系统怎么量都是小的；素材本身不动，
+            // 宽高比 75:49 不变，跟其它页签同高 28pt。
             Tab(value: DYMainTab.plus) {
                 EmptyView()
             } label: {
-                Image("DouDuoPlusIcon")
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 43, height: 28)
-                    .accessibilityLabel("发布")
+                plusTabIcon
             }
             Tab(value: DYMainTab.messages) {
                 DYMessagesScreen(bridge: bridge, onMine: { mainTab = .mine }, onWeb: { url in
@@ -4130,14 +4159,14 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                 .padding(.top, anchorsHeaderToWindow ? 8 : headerTopInset)
                 .background {
                     LinearGradient(colors: [.black.opacity(0.42), .clear], startPoint: .top, endPoint: .bottom)
+                        .opacity(headerChromeHidden ? 0 : 1)
                         .ignoresSafeArea(edges: .top).allowsHitTesting(false)
                 }
                 .offset(y: anchorsHeaderToWindow ? -header.frame(in: .global).minY : 0)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("douyin.feed.header")
-                .opacity(cleanScreen || liveRoomOpen || presentsLandscapeComments ? 0 : 1)
-                .allowsHitTesting(!cleanScreen && !liveRoomOpen && !(compactDuoHeader && showComments))
-                .accessibilityHidden(cleanScreen || liveRoomOpen || presentsLandscapeComments)
+                // 顶栏整体的淡出/禁点/无障碍隐藏原来挂在这里；现在清屏按钮要留在顶栏左上角
+                // 且清屏后仍可点，所以淡出改到 topBar 内部，只作用在频道+搜索组上（见 topBar）。
             }
             .ignoresSafeArea(.container, edges: anchorsHeaderToWindow ? .top : [])
         }
@@ -4166,6 +4195,10 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
 
     }
 
+    /// 顶栏频道+搜索的淡出条件（清屏 / 进直播间 / 横屏评论）：只淡频道和搜索，
+    /// 左上角的清屏按钮不参与——清屏后要靠它点回来（见 topBar）。
+    private var headerChromeHidden: Bool { cleanScreen || liveRoomOpen || presentsLandscapeComments }
+
     private var headerSearch: some View {
         Button {
             openSearch()
@@ -4184,11 +4217,38 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         .accessibilityHidden(showSearch && searchIsSplit)
     }
 
+    /// 竖栏清屏按钮（用户 2026-12-04：加到左上角，跟右上角搜索对称；只在竖栏生效）：
+    /// 跟 headerSearch 同款——22pt 细字重、44×44 点按区，点一下清屏、再点恢复。
+    /// 用本页自己的 cleanScreen 状态（视频页通过 duoCleanScreen 环境值读它，跟原来
+    /// DYNativeVideoActions.cleanButton / 经典底栏沉浸按钮是同一个开关）。
+    /// 注意它不能跟顶栏一起淡出——清屏后要靠它点回来，所以淡出只作用在顶栏的频道+搜索组上。
+    private var headerCleanScreen: some View {
+        Button {
+            cleanScreen.toggle()
+        } label: {
+            Image(systemName: cleanScreen ? "eye" : "eye.slash")
+                .font(.system(size: 22, weight: .light))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(cleanScreen ? "退出清屏" : "清屏")
+        .accessibilityIdentifier("douyin.cleanScreen")
+    }
+
     /// 保留原版频道切换；两侧操作及安全区由系统导航栏管理。
     /// 截图布局：最左侧加“直播”文字按钮（点按进直播频道），文字 tab 只留现成栏目关注/推荐，
     /// 不加 STEM、不加社区/好友；左右滑切频道仍按原顺序（关注/直播/推荐）走。
     private var topBar: some View {
         HStack(spacing: 0) {
+            // 竖栏清屏按钮：放 HStack 第一列，跟最后一列的搜索镜像对称（左上角对右上角）。
+            // 只在竖栏生效；进直播间 / 横屏评论时不渲染（跟顶栏一起藏）；清屏时不藏、不禁点，
+            // 否则清屏后没地方点回来。
+            if usesOldDock && !liveRoomOpen && !presentsLandscapeComments {
+                headerCleanScreen
+                    .frame(maxWidth: .infinity)
+                    .allowsHitTesting(!(compactDuoHeader && showComments))
+            }
+            Group {
             if screenshotLayout {
                 Button { tapChannel(.live) } label: {
                     VStack(spacing: 3) {
@@ -4220,7 +4280,13 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                 .accessibilityValue(channel == .recommend && refreshing ? "正在刷新" : tab == channel ? "已选择" : "")
                 .accessibilityHint(channel == .recommend && tab == .recommend ? "再次点击刷新推荐" : "切换频道")
             }
-            headerSearch.frame(maxWidth: .infinity)
+                headerSearch.frame(maxWidth: .infinity)
+            }
+            // 频道+搜索跟原来一样随清屏/直播间/横屏评论淡出（条件和原来顶栏整体淡出一致）；
+            // 左上角清屏按钮在 Group 外面，不参与淡出。
+            .opacity(headerChromeHidden ? 0 : 1)
+            .allowsHitTesting(!cleanScreen && !liveRoomOpen && !(compactDuoHeader && showComments))
+            .accessibilityHidden(headerChromeHidden)
         }
         .frame(maxWidth: .infinity)
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("douduo.feed")) } action: { topChrome = $0 }
