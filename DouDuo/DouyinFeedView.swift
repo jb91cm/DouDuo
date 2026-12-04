@@ -4827,13 +4827,21 @@ struct DYClassicVideoPage: View {
             || (!DYDuoMetrics.isDuoHardware && vSize == .regular))
     }
     private var railWidth: CGFloat { hSize == .compact ? 50 : 54 }
-    /// 展开竖屏判断：Duo 铰链打开（未折叠）且竖向尺寸类是 regular（竖屏）。
-    /// 折叠竖屏（铰链合上）保持原来那样——底部横排；
-    /// 展开横屏（vSize compact）也走底部横排；只有展开竖屏走右侧竖栏。
+    /// 展开竖屏判断：Duo 铰链打开（未折叠）且窗口是竖向（高 > 宽）。
+    /// 注意：不能只用 vSize == .regular 判竖屏——展开内屏是 iPad 级大屏，
+    /// 横屏时竖向尺寸类也是 regular（实测 2.0.7 #10：展开横屏底部四键被
+    /// isUnfoldedPortrait 误判成竖屏藏掉了，见 DouyinFeedView.swift 5046 行）。
+    /// 窗口宽高比才是方向的实据；拿不到窗口时回落到 vSize 判断（保持旧行为）。
+    /// 折叠竖屏（铰链合上）保持原来那样——底部横排；展开横屏也走底部横排；
+    /// 只有展开竖屏走右侧竖栏。
     ///（用户 2026-12-04 纠正：竖栏是展开竖屏的，折叠竖屏不动。之前用 hSize == .compact
     /// 判竖屏是反的——折叠竖屏才是 compact，展开竖屏是 regular。）
     private var isUnfoldedPortrait: Bool {
-        DYDuoMetrics.isDuoHardware && !hingeClosed && vSize == .regular
+        guard DYDuoMetrics.isDuoHardware, !hingeClosed else { return false }
+        if let size = videoWindow?.bounds.size, size.width > 0, size.height > 0 {
+            return size.height > size.width
+        }
+        return vSize == .regular
     }
     /// 截图布局底部行居中要扣掉的右侧 Dock 列宽：运行时量到的系统列宽，
     /// 不是写死的数——窗口安全区（折叠/展开会变）和布局 rail 宽取大者，
@@ -5072,7 +5080,10 @@ struct DYClassicVideoPage: View {
                         let viewportBottom = viewport.frame(in: .global).maxY
                         let windowBottom = videoWindow?.bounds.maxY ?? viewportBottom
                         // Keep the rail beside the description and clear of the home dock.
-                        let bottomPadding = max(0, viewportBottom - windowBottom + 96) + bottomBar
+                        // 截图布局展开竖屏：右栏再整体上抬 56pt（用户 2026-12-04 实测：
+                        // 头像约 62% 高、分享键约 88% 高，几乎贴着底部 Dock；往上一点，
+                        // 留出空隙）。只动截图布局的右栏，经典模式右栏（actionCapsule）不动。
+                        let bottomPadding = max(0, viewportBottom - windowBottom + 96) + bottomBar + (screenshotLayout ? 56 : 0)
                         rail.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                             .padding(.bottom, bottomPadding)
                     }
