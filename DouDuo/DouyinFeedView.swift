@@ -3652,15 +3652,6 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             .foregroundStyle(selected ? .white : .gray)
     }
 
-    /// TikTok 原版互动图标（template imageset）：固定尺寸，颜色由调用处的
-    /// rowItem / railItem 的 tint（.foregroundStyle）着色；点赞红 / 收藏黄照旧。
-    private func tiktokIcon(_ name: String, size: CGFloat) -> some View {
-        Image(name)
-            .resizable()
-            .aspectRatio(contentMode: .fit)
-            .frame(width: size, height: size)
-    }
-
     private var systemTabs: some View {
         TabView(selection: Binding(get: { mainTab }, set: { selectMainTab($0) })) {
             // 竖栏 Dock 从上到下：首页 / 关注 / + / 消息 / 我的。四个页签用 TikTok 原版
@@ -4952,7 +4943,8 @@ struct DYClassicVideoPage: View {
             //（其他时候底部横排已占了互动入口，右栏不重复出现）。
             if (!screenshotLayout || isUnfoldedPortrait), !cleanScreen && !inlineCommentVisible && !inlineNavigation && (!systemBars || verticalBarEdge == nil || bottomBar > 0) {
                 // 截图布局展开竖屏时用 TikTok 原版图标的右栏；其他情况保持原来的胶囊右栏不动。
-                let rail = (screenshotLayout ? screenshotPortraitCapsule(fg) : actionCapsule(fg))
+                // 两边返回的 View 类型不同，三元表达式不能直接并（会报 mismatched types），用 AnyView 抹平。
+                let rail: AnyView = screenshotLayout ? AnyView(screenshotPortraitCapsule(fg)) : AnyView(actionCapsule(fg))
                     .modifier(DYRailReservedNudge())
                     .padding(.trailing, actionRailTrailingPadding)
                 if lowersActionRail {
@@ -5258,6 +5250,17 @@ struct DYClassicVideoPage: View {
             .ddMediaGlassCapsule()
             .frame(width: DYRailCapsule.columnWidth)
             .modifier(DYHoldBoostArea(control: item.images.isEmpty ? boost : nil))
+    }
+
+    /// TikTok 原版互动图标（template imageset）：固定尺寸，颜色由调用处的
+    /// rowItem / railItem 的 tint（.foregroundStyle）着色；点赞红 / 收藏黄照旧。
+    /// 注意：必须放在 DYClassicVideoPage 里（rowItem / railItem 在这里调用它），
+    /// 放在 DYClassicFeedScreen 里是 private，跨 struct 调用会报找不到。
+    private func tiktokIcon(_ name: String, size: CGFloat) -> some View {
+        Image(name)
+            .resizable()
+            .aspectRatio(contentMode: .fit)
+            .frame(width: size, height: size)
     }
 
     /// 截图布局竖屏时的右侧竖栏，和 actionCapsule 同样的玻璃胶囊外壳，
