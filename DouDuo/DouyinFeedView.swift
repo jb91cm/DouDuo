@@ -3787,14 +3787,15 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             // + 不是页面：Tab 的内容永远不会显示（selectMainTab 拦住，mainTab 不变），
             // 只是借 Dock 的正常排列占一个位子；点它打开设置。
             // TikTok 原版 btn_home_add：75×49pt 横向长方形，original 渲染，按宽高比
-            // 显示，不要压成正方形；比其它 28pt 页签宽是正常的（TikTok 原版就是这样）。
+            // 显示，不要压成正方形；用户 2026-12-04 说加号太宽，改成跟其它页签
+            // 一样高（28pt），宽按比例 43pt，比原来 75×49 窄一圈。
             Tab(value: DYMainTab.plus) {
                 EmptyView()
             } label: {
                 Image("DouDuoPlusIcon")
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    .frame(width: 75, height: 49)
+                    .frame(width: 43, height: 28)
                     .accessibilityLabel("发布")
             }
             Tab(value: DYMainTab.messages) {
