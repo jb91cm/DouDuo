@@ -81,9 +81,13 @@ struct DYClassicExpandableTitle: View {
     let secondary: Color
     var hashtagNames: [String] = []
     var onExpand: (() -> Void)? = nil
+    /// 字体微调（pt），默认 0；截图布局传 -1，文案小 1pt。
+    var pointSizeDelta: CGFloat = 0
 
     @Environment(\.dySearchHashtag) private var searchHashtag
     @ScaledMetric(relativeTo: .subheadline) private var pointSize = DYCaptionText.basePointSize
+    /// 实际用的字号：ScaledMetric 的值 + 微调。
+    private var effectivePointSize: CGFloat { pointSize + pointSizeDelta }
     @State private var expanded = false
     @State private var width: CGFloat = 0
     @State private var truncatedText: String?
@@ -96,7 +100,7 @@ struct DYClassicExpandableTitle: View {
     }
 
     private var previewLayout: PreviewLayout {
-        PreviewLayout(text: text, hashtags: hashtagNames, width: width, pointSize: pointSize)
+        PreviewLayout(text: text, hashtags: hashtagNames, width: width, pointSize: effectivePointSize)
     }
 
     private var visibleCaption: AttributedString {
@@ -104,10 +108,10 @@ struct DYClassicExpandableTitle: View {
         let offersExpansion = onExpand != nil || expanded || prefix != nil
         var caption = DYCaptionText.styled(prefix ?? text, hashtags: hashtagNames, foreground: foreground,
                                            link: offersExpansion ? DYCaptionText.expandURL : nil,
-                                           canSearch: searchHashtag != nil, pointSize: pointSize)
+                                           canSearch: searchHashtag != nil, pointSize: effectivePointSize)
         if expanded || prefix != nil {
             var action = AttributedString(expanded ? "  收起" : DYCaptionText.expandSuffix)
-            action.font = .system(size: pointSize, weight: .bold)
+            action.font = .system(size: effectivePointSize, weight: .bold)
             action.foregroundColor = secondary
             action.link = DYCaptionText.actionURL
             caption += action
@@ -117,7 +121,7 @@ struct DYClassicExpandableTitle: View {
 
     var body: some View {
         Text(visibleCaption)
-            .font(.system(size: pointSize))
+            .font(.system(size: effectivePointSize))
             .foregroundStyle(foreground)
             .tint(foreground)
             .lineLimit(expanded ? nil : 2)
