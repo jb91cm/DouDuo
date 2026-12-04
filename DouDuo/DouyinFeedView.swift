@@ -3770,7 +3770,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         let size = CGSize(width: 43, height: 28)
         return UIGraphicsImageRenderer(size: size).image { _ in
             source.draw(in: CGRect(origin: .zero, size: size))
-        }.withRenderingMode(.original)
+        }.withRenderingMode(.alwaysOriginal)
     }()
 
     private var plusTabIcon: some View {
