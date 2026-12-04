@@ -4943,8 +4943,12 @@ struct DYClassicVideoPage: View {
             //（其他时候底部横排已占了互动入口，右栏不重复出现）。
             if (!screenshotLayout || isUnfoldedPortrait), !cleanScreen && !inlineCommentVisible && !inlineNavigation && (!systemBars || verticalBarEdge == nil || bottomBar > 0) {
                 // 截图布局展开竖屏时用 TikTok 原版图标的右栏；其他情况保持原来的胶囊右栏不动。
-                // 两边返回的 View 类型不同，三元表达式不能直接并（会报 mismatched types），用 AnyView 抹平。
-                let rail: AnyView = screenshotLayout ? AnyView(screenshotPortraitCapsule(fg)) : AnyView(actionCapsule(fg))
+                // 两边返回的 View 类型不同，三元表达式不能直接并；两边都包 AnyView，
+                // 再把整个三元用括号括起来，后面的 modifier/padding 才挂在整个 AnyView 上。
+                // 不加括号的话链只挂在 else 那一边，类型又对不上（#9 就是这么失败的）。
+                let rail = (screenshotLayout
+                    ? AnyView(screenshotPortraitCapsule(fg))
+                    : AnyView(actionCapsule(fg)))
                     .modifier(DYRailReservedNudge())
                     .padding(.trailing, actionRailTrailingPadding)
                 if lowersActionRail {
