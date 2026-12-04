@@ -144,9 +144,10 @@ struct DYSystemTabBar: ViewModifier {
             content.toolbarVisibility(hidden ? .hidden : .visible, for: .tabBar)
                 .toolbarVerticalCompressionBehavior(.prefersToolbarItems)
                 .toolbarBackgroundVisibility(.hidden, for: .bottomBar)
-                // 竖栏 Dock 玻璃固定染成半透明黑（TikTok 那个色）；只在这个分支生效，
-                // 其它模式的标签栏不动。系统认不认这个染色，真机验证。
-                .toolbarBackground(.black.opacity(0.45), for: .tabBar)
+                // 竖栏 Dock 玻璃固定染成纯黑；只在这个分支生效，
+                // 其它模式的标签栏不动。之前是半透明黑 .black.opacity(0.45)，
+                // 用户 2026-12-04 真机验证说标签栏颜色不是黑色，改成纯黑。
+                .toolbarBackground(.black, for: .tabBar)
                 .tabBarMinimizeBehavior(.never)
                 .onChange(of: hidden, initial: true) { _, h in
                     if let owner { DYClassicBarState.shared.set(owner, hidden: h) }
