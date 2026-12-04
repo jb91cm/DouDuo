@@ -2,10 +2,12 @@ import SwiftUI
 import UIKit
 
 /// Declaration order is also the system vertical tab bar's order.
+/// + 不是页面，只是个按钮：它永远不会被写进持久化（选它时直接开设置，mainTab 不变），
+/// 但为了能放进 TabView 的 Dock 仍需一个 Tab 值；mainTab 的 get 会把万一存下来的 + 兜底成首页。
 enum DYMainTab: String, CaseIterable, Hashable {
     /// 当前大页的持久化键（重启恢复要和代码状态一致）
     static let storageKey = "duoduomain_tab_v1"
-    case mine = "我的", messages = "消息", home = "首页"
+    case home = "首页", following = "关注", plus = "发布", messages = "消息", mine = "我的"
 }
 
 /// Reject Home reselection at the native tab controller, before the system
@@ -93,6 +95,42 @@ struct DYHomeReselectionGuard: UIViewControllerRepresentable {
     }
 }
 
+/// 截图布局开关的持久化键（默认关，只在经典家族里生效）：
+/// 顶部 LIVE + 关注/推荐、互动放底部横排、左下作者胶囊。导航本身不归它管。
+enum DYClassicToggles {
+    static let screenshotLayoutKey = "douyin_screenshot_layout_v1"
+}
+
+/// 截图布局底部互动行那层液态玻璃的染色：设置 → 界面 → 液态玻璃颜色里可自定义，
+/// 默认黑色半透明（TikTok 那个深色玻璃底）。
+enum DYGlassTint {
+    static let key = "douyin_glass_tint_hex_v1"
+    static let defaultHex = "000000"
+    /// 染色不透明度：半透明就是 0.45；换颜色也保持这个透明度。
+    static let opacity: CGFloat = 0.45
+    static func color(hex: String) -> Color { Color(hex: hex) ?? .black }
+}
+
+extension Color {
+    /// 6 位十六进制（"000000" 或 "#000000"），非法返回 nil。
+    init?(hex: String) {
+        var h = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        if h.hasPrefix("#") { h.removeFirst() }
+        guard h.count == 6, let v = UInt64(h, radix: 16) else { return nil }
+        self.init(red: Double((v >> 16) & 0xff) / 255,
+                  green: Double((v >> 8) & 0xff) / 255,
+                  blue: Double(v & 0xff) / 255)
+    }
+
+    /// 转 6 位十六进制（不含 #），ColorPicker 存回 AppStorage 用。
+    var hexString: String {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        guard UIColor(self).getRed(&r, green: &g, blue: &b, alpha: &a) else { return "000000" }
+        return String(format: "%02X%02X%02X",
+                      Int((r * 255).rounded()), Int((g * 255).rounded()), Int((b * 255).rounded()))
+    }
+}
+
 /// Let the system compress tabs before video actions when its shared vertical
 /// column runs out of room. The expanded selector remains a native TabView.
 struct DYSystemTabBar: ViewModifier {
@@ -100,7 +138,21 @@ struct DYSystemTabBar: ViewModifier {
     var owner: DYMainTab? = nil
     @AppStorage(DDChromeMode.key) private var mode = DDChromeMode.classic.rawValue
     @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 27.1, *), mode == DDChromeMode.duoClassic.rawValue {
+        if #available(iOS 27.1, *), mode == DDChromeMode.duoDock.rawValue {
+            // “竖栏”布局：老版系统竖栏 Dock（v1.3.14–v1.7.5 的经典导航，cde540e 之前）。
+            // 视频互动胶囊和 Dock 共用同一根竖栏，空间不够时系统先压缩页签；没有底部文字栏。
+            content.toolbarVisibility(hidden ? .hidden : .visible, for: .tabBar)
+                .toolbarVerticalCompressionBehavior(.prefersToolbarItems)
+                .toolbarBackgroundVisibility(.hidden, for: .bottomBar)
+                // 竖栏 Dock 玻璃固定染成半透明黑（TikTok 那个色）；只在这个分支生效，
+                // 其它模式的标签栏不动。系统认不认这个染色，真机验证。
+                .toolbarBackground(.black.opacity(0.45), for: .tabBar)
+                .tabBarMinimizeBehavior(.never)
+                .onChange(of: hidden, initial: true) { _, h in
+                    if let owner { DYClassicBarState.shared.set(owner, hidden: h) }
+                }
+        } else if #available(iOS 27.1, *), mode == DDChromeMode.duoClassic.rawValue {
+            // “经典”布局（2.0.0 默认）：隐藏系统 tabBar，导航改走底部 50pt 文字栏。
             content.toolbarVisibility(.hidden, for: .tabBar)
                 .toolbarVerticalBehavior(.disabled)
                 .toolbarBackgroundVisibility(.hidden, for: .bottomBar)
@@ -193,7 +245,8 @@ struct DYClassicBottomBar<More: View>: View {
     @Environment(\.appTheme) private var theme
     @Environment(\.colorScheme) private var scheme
 
-    private var overVideo: Bool { tab == .home }
+    /// 关注页和首页一样是视频页（从竖栏切到经典后也可能停在关注）：底部栏保持透明。
+    private var overVideo: Bool { tab == .home || tab == .following }
     private var ink: Color { overVideo ? .white : Color.primary }
 
     var body: some View {
@@ -382,26 +435,31 @@ struct DYNativeVideoActions: View {
             }
         }
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Group {
-                    if let onBack { standaloneControls(onBack) }
-                    else { cleanButton }
-                }
-                .background(DYToolbarFrameReader { frame, height in
-                    withTransaction(Transaction(animation: nil)) {
-                        anchorFrame = frame
-                        windowHeight = height
+            // NOTE: ToolbarContent.hidden(_:) is marked unavailable in the iOS 27.1 SDK,
+            // so the item is included conditionally instead of being hidden.
+            if onBack != nil && verticalEdge != nil {
+                ToolbarItem(placement: .primaryAction) {
+                    Group {
+                        if let onBack { standaloneControls(onBack) }
+                        else { cleanButton }
                     }
-                })
+                    .background(DYToolbarFrameReader { frame, height in
+                        withTransaction(Transaction(animation: nil)) {
+                            anchorFrame = frame
+                            windowHeight = height
+                        }
+                    })
+                }
+                .axisBehavior(.verticalPreferred)
+                .visibilityPriority(.high)
             }
-            .axisBehavior(.verticalPreferred)
-            .visibilityPriority(.high)
-            .hidden(onBack == nil || verticalEdge == nil)
 
             // The stable controls anchor is independent of this group's size.
             // A new item identity invalidates the native cached fitting size.
             ToolbarItem(id: "video-actions-\(Int(slotHeight))-\(Int(standaloneBottomClearance))", placement: .bottomBar) {
-                if verticalEdge != nil, let actions {
+                // NOTE: ToolbarContent.hidden(_:) is unavailable in the iOS 27.1 SDK;
+                // the isClean case is folded into this condition instead.
+                if verticalEdge != nil, let actions, !isClean {
                     VStack(spacing: 4) {
                         DYAuthorAvatarControl(image: actions.avatarImage, name: actions.authorName,
                                               onAuthor: actions.onAuthor, follow: actions.follow)
@@ -423,7 +481,6 @@ struct DYNativeVideoActions: View {
             .sharedBackgroundVisibility(.hidden)
             .axisBehavior(.verticalPreferred)
             .visibilityPriority(.high)
-            .hidden(actions == nil || verticalEdge == nil || isClean)
         }
         // Retain the last measured slot across navigation and sheets.
     }

@@ -13,6 +13,7 @@ struct DYSettingsScreen: View {
     @Environment(\.colorScheme) private var scheme
     @AppStorage(DDAppearance.key) private var appearance = DDAppearance.dark.rawValue
     @AppStorage(DDChromeMode.key) private var chromeMode = DDChromeMode.classic.rawValue
+    @AppStorage(DYClassicToggles.screenshotLayoutKey) private var screenshotLayout = false
     @AppStorage(DYVideoAmbient.key) private var ambientLevel = DYVideoAmbient.defaultLevel
     @AppStorage(DYAutoPiP.storageKey) private var autoPiP = false
     @AppStorage(DYLaunchMute.key) private var launchMuted = false
@@ -57,6 +58,10 @@ struct DYSettingsScreen: View {
                         }
                         .labelsHidden()
                         .accessibilityIdentifier("settings.chrome")
+                    }
+                    DDSettingRow(icon: "rectangle.bottomthird.inset.filled", tint: .pink, title: "截图布局", subtitle: "只在经典 / 竖栏模式下生效：顶栏只留关注和推荐，互动改到底部横排") {
+                        Toggle("截图布局", isOn: $screenshotLayout).labelsHidden().tint(accent)
+                            .accessibilityIdentifier("settings.screenshotLayout")
                     }
                 } header: { Text("界面") }
 
