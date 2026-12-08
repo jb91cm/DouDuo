@@ -15,7 +15,7 @@ workflows:
       - name: Fetch VLCKit
 
         script: |
-          ./scripts/fetch-vlckit.sh
+          sh scripts/fetch-vlckit.sh
 
       - name: Build DouDuo (unsigned, Release)
 
