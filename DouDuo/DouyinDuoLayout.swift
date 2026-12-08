@@ -1,4 +1,4 @@
-// DouDuo 三姿态：外屏 / 半折叠 / 内屏平放。
+// 抖多三姿态：外屏 / 半折叠 / 内屏平放。
 // iOS 27.1 用 ArrangementView.overlay（书本：视频 leading、评论 trailing；桌面：视频在上、评论在下）。
 // 更低版本回退容器宽度 wide>=700，不读方向、不读 UIScreen。
 import SwiftUI
@@ -762,7 +762,7 @@ struct DYCommentPlayerLayout<Video: View>: View {
     @ViewBuilder var video: (EdgeInsets) -> Video
 
     private var usesClassicLayout: Bool {
-        if #available(iOS 27.1, *) { return chromeModeRaw == DDChromeMode.duoClassic.rawValue }
+        if #available(iOS 27.1, *) { return DDChromeMode.isClassicFamily(rawValue: chromeModeRaw) }
         return false
     }
 
@@ -890,9 +890,15 @@ extension View {
         if #available(iOS 27.1, *) { self.toolbarVerticalBehavior(.disabled) }
         else { self }
     }
-    @ViewBuilder func dyPanelGlass<S: Shape>(in shape: S) -> some View {
-        if #available(iOS 26.0, *) { self.glassEffect(.regular, in: shape) }
-        else { self.background(.ultraThinMaterial, in: shape) }
+    @ViewBuilder func dyPanelGlass<S: Shape>(in shape: S, tint: Color? = nil) -> some View {
+        if #available(iOS 26.0, *) {
+            // 液态玻璃可以染色：.tint() 给玻璃染上颜色，TikTok 那种半透明黑就是
+            // .regular.tint(.black.opacity(0.45))；不传 tint 就是原版无色玻璃。
+            if let tint { self.glassEffect(.regular.tint(tint), in: shape) }
+            else { self.glassEffect(.regular, in: shape) }
+        } else if let tint {
+            self.background(tint, in: shape)
+        } else { self.background(.ultraThinMaterial, in: shape) }
     }
 }
 
@@ -936,9 +942,14 @@ struct DYClosedPortraitAlignment: ViewModifier {
     let viewport: CGSize
     let videoAspect: Double
     let fills: Bool
+    /// Fit 画面是否偏上摆放。评论把视频移到上方时由评论的位移接管，这里不再叠加。
+    var raisesFit: Bool = true
     func body(content: Content) -> some View {
+        let fitted = DYVideoFit.contentSize(container: viewport, videoAspect: videoAspect, fillWidth: fills)
         content.offset(x: DYDuoMetrics.closedPortraitVideoOffset(viewport: viewport, videoAspect: videoAspect,
-                       fills: fills, isDuo: DYDuoMetrics.isDuoHardware, isClosed: hingeClosed))
+                                                                 fills: fills, isDuo: DYDuoMetrics.isDuoHardware, isClosed: hingeClosed),
+                       y: raisesFit ? DYVideoFit.fitVerticalBias(viewport: viewport, fitted: fitted,
+                                                                 isDuo: DYDuoMetrics.isDuoHardware) : 0)
     }
 }
 

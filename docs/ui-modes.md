@@ -1,8 +1,8 @@
-# 四种界面模式的维护规矩
+# 五种界面模式的维护规矩
 
-DouDuo 有四种界面：**默认 / 简洁 / 极简 / 经典**（`DDChromeMode`：`classic` / `rail` / `minimal` / `duoClassic`）。
+抖多有五种界面：**默认 / 简洁 / 极简 / 经典 / 竖栏**（`DDChromeMode`：`classic` / `rail` / `minimal` / `duoClassic` / `duoDock`）。
 
-**原则：交互统一，同一份代码。** 只有「菜单放在哪」或「手势冲突」的地方允许分开写。新功能默认四种模式都要有；改一个 bug，四种模式一起好。
+**原则：交互统一，同一份代码。** 只有「菜单放在哪」或「手势冲突」的地方允许分开写。新功能默认五种模式都要有；改一个 bug，五种模式一起好。
 
 ## 代码结构
 
@@ -45,6 +45,11 @@ DouDuo 有四种界面：**默认 / 简洁 / 极简 / 经典**（`DDChromeMode`�
    - 经典：默认 3 行，点正文 / 「…展开」打开简介面板（作者、关注、全文、发布时间，下面接评论）——`DYClassicExpandableTitle`。
    - 默认 / 简洁 / 极简：默认 1 行，点「展开」原地展开、「收起」收回——`DYExpandableTitle`。
    - 不要再把两边合并。
+
+6. **截图布局与竖栏模式（经典家族内的变体）**
+   - 界面模式新增「竖栏」（`DDChromeMode.duoDock`）：导航用回老版 iOS 27.1 系统竖栏 TabView Dock（我的 / 消息 / 首页），底部 50pt 文字栏不渲染；互动仍走右侧胶囊（`DYNativeVideoActions`，由 `DYActiveVideoActionsKey` 供数）。与「经典」同属经典家族（`DDChromeMode.isClassicFamily`），共用 `DYClassicFeedScreen` / `DYClassicVideoPage`，只在导航这一处分开。
+   - 「截图布局」开关（`douyin_screenshot_layout_v1`，设置 → 界面 → 截图布局）：只在经典家族内生效。顶栏只留关注 / 推荐两个文字栏目 + LIVE 图标；右侧互动胶囊收掉，底部改横排互动行（点赞 / 评论 / 收藏 / 分享，收藏用书签图标）；左下作者行改圆头像 + @名字 + 红色关注胶囊，简介后加「| 查看原内容」，相关搜索 pill（无词不显示）、「AI 生成」标签（仅 `aiDeclaration != nil` 时）。与竖栏模式叠加时：竖栏 Dock 导航 + 底部横排互动，右侧胶囊同样收掉。
+   - 理由：这是用户点名的两种排布，不是功能差异；开关默认关，不动默认行为。
 
 ## 已统一 / 计划统一给所有模式
 
