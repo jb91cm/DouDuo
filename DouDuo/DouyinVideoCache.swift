@@ -60,9 +60,14 @@ actor DYVideoCache {
     /// 不超过这个时长的算短视频：整条几秒内下完，优先下；更长的排在后面，不堵下一条
     static let blockingDuration: Double = 90
     /// 给下一、下下条准备完整缓存。
-    static let headPrefetch = 2
+    static let headPrefetch = 30
+    /// 对照用：DOUDUO_HEADS=<条数> 临时改预取开头的条数；没设时行为不变
+    nonisolated static var headPrefetchCount: Int {
+        ProcessInfo.processInfo.environment["DOUDUO_HEADS"].flatMap(Int.init).map { max(0, $0) } ?? headPrefetch
+    }
     static let assumeBitsPerSecond: Double = 2_500_000
-    static let maxBytes = 2 * 1024 * 1024 * 1024
+    /// 视频缓存体积上限，跟随设置里的缓存上限
+    nonisolated static var maxBytes: Int { DYCacheLimit.videoBytes }
 
     struct Entry: Codable {
         var aweme: DYAweme
@@ -181,9 +186,9 @@ actor DYVideoCache {
         // 省流量（whole=0）时一条都不整条下；关掉省流量就按设置条数整条下（长视频也下，仍受 30 分钟 / 400MB 上限）
         let plan = (whole == 0 ? [] : Self.plan(current: target, ahead: follow))
             .filter { !(DYStream.enabled && current != nil && $0 == target.id) }
-        // 边下边播时：先把后面两条的开头下好，再整条预下（整条下载会把下一条的开头挤掉，见 fillHead）
+        // 边下边播时：先把后面最多 30 条的开头下好（低优先级、串行），再整条预下（整条下载会把下一条的开头挤掉，见 fillHead）
         let heads = DYStream.enabled
-            ? Array(rest.prefix(2)).filter { $0.images.isEmpty && $0.play != nil && Self.localURL($0.id) == nil }
+            ? Array(rest.prefix(Self.headPrefetchCount)).filter { $0.images.isEmpty && $0.play != nil && Self.localURL($0.id) == nil }
             : []
         job = Task { [weak self] in
             await previous?.value
@@ -501,6 +506,19 @@ actor DYVideoCache {
         save()
     }
 
+    /// 非推荐流的播放器（搜索结果、作者作品、分享视频等）里出现过的视频：不是推荐流「待看」，
+    /// 下完入库时也要记成已看，否则重启后会被当成启动秒开池，反复塞回推荐最前面。
+    func markListWatched(_ ids: [String]) {
+        var changed = false
+        for id in ids {
+            watchedIDs.insert(id)
+            guard let i = entries.firstIndex(where: { $0.aweme.id == id }), !entries[i].watched else { continue }
+            entries[i].watched = true
+            changed = true
+        }
+        if changed { save() }
+    }
+
     private func stopAutomaticWork() async {
         let pendingJob = job
         let pendingCompletion = longCompletion
@@ -529,8 +547,9 @@ actor DYVideoCache {
         let heads = Self.headFiles()
         let headBytes = heads.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
         let bytes = entries.reduce(headBytes) { $0 + $1.bytes }
-        DYStreamStore.shared.clearAll()
         let removed = DYStorageFiles.removeIfPresent(Self.dir)
+        // stream 在 dd-videos 里面：先删外层再清边下边播，clearAll 会把 stream 目录重新建好
+        DYStreamStore.shared.clearAll()
         entries.removeAll { Self.automaticURL($0.aweme.id) == nil }
         let removedTemporary = DYStorageFiles.removeVideoWork()
         return (removed ? bytes : 0, removed && removedTemporary)
@@ -550,6 +569,19 @@ actor DYVideoCache {
                 _ = DYStorageFiles.removeIfPresent(file)
             }
         }
+    }
+
+    /// 缓存总量超上限时回收：先删看过的，再删最早的；留下最新两条（下一条、下下条正在用）。返回释放的字节数
+    func shrink(freeing need: Int64) -> Int64 {
+        guard !clearing, need > 0 else { return 0 }
+        var freed: Int64 = 0
+        while freed < need, entries.count > 2 {
+            let idx = entries.firstIndex(where: \.watched) ?? 0
+            let e = entries.remove(at: idx)
+            if DYStorageFiles.removeIfPresent(Self.fileURL(e.aweme.id)) { freed += Int64(e.bytes) }
+        }
+        if freed > 0 { save() }
+        return freed
     }
 
     /// 超上限：先删看过的（最早的先删），还超就删最早加进来的
