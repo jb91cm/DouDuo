@@ -1,4 +1,4 @@
-// DouDuo 扩展功能：搜索 / 我的（喜欢·收藏·历史·稍后再看）/ 关注 / 作者主页 / 弹幕 / 楼中楼 / 保存到相册
+// 抖多扩展功能：搜索 / 我的（喜欢·收藏·历史·稍后再看）/ 关注 / 作者主页 / 弹幕 / 楼中楼 / 保存到相册
 // 全部接口都走隐藏签名页（DouyinBridge.call），和推荐流同一套签名，不逆向。
 import SwiftUI
 import Combine
@@ -130,7 +130,7 @@ extension DouyinBridge {
         }
         let p = try JSONDecoder().decode(DYListPage.self, from: d)
         if p.code == 8 || p.code == 2483 || (p.msg ?? "").contains("未登录") || (p.msg ?? "").contains("请先登录") {
-            throw DYError.bad("抖音未登录：请在「我的」中登录后重试")
+            throw DYError.bad(js == Self.searchJS ? DYSearchGate.loginRequiredMessage : "抖音未登录：请在「我的」中登录后重试")
         }
         if js == Self.searchJS, p.status < 0 {
             throw DYError.bad(p.status == -2 || p.status == -3 ? "搜索请求超时，请稍后重试" : "搜索连接失败，请稍后重试")
@@ -198,8 +198,11 @@ extension DouyinBridge {
 
     func followFeed(cursor: String) async throws -> (items: [DYAweme], cursor: String, hasMore: Bool) {
         // 未登录时抖音的关注流接口不报错，会塞推荐内容（游客兜底）。
-        // 必须先确认登录态，否则「关注」页会显示一堆不是关注的人。
-        if cursor == "0" { _ = try await selfProfile() }
+        // 只查本地 cookie 的 sessionid：以前先打一次 selfProfile，关注页首屏白等 0.3~1 秒。
+        if cursor == "0" {
+            let logged = await DYLoginState.hasSession()
+            if !logged { throw DYError.bad("抖音未登录：请在「我的」中登录后重试") }
+        }
         let r = try await list(Self.followJS, ["cursor": cursor])
         #if DEBUG
         if cursor == "0" {
@@ -321,19 +324,26 @@ extension DouyinBridge {
     /// 回复楼中楼：replyID = 一级评论 cid，replyToReplyID = 被回复的那条楼中楼 cid（网页 publishCommentItem 同款）
     /// image：已经传到 ImageX 的评论图片（`uploadCommentImage` 的结果）。带图时正文可以为空；一次一张（网页同款）
     func publishComment(_ awemeID: String, text: String, replyID: String? = nil, replyToReplyID: String? = nil,
-                        image: DYImageXUploadResult? = nil) async throws -> DYComment {
+                        image: DYImageXUploadResult? = nil, meta: DYCommentMeta? = nil) async throws -> DYComment {
+        // enterFrom 留空 = 网页路径按签名页当前地址自己判断；原生路径 referer 是视频页，固定 video_detail
+        let meta = meta ?? DYCommentTiming.meta(awemeID, enterFrom: "")
         let args: [String: Any] = ["id": awemeID, "text": text, "reply": replyID ?? "0", "replyTo": replyToReplyID ?? "0",
                                    "imgUri": image?.uri ?? "", "imgW": String(image?.width ?? 0),
-                                   "imgH": String(image?.height ?? 0), "imgFmt": image?.format ?? ""]
+                                   "imgH": String(image?.height ?? 0), "imgFmt": image?.format ?? "",
+                                   "sendCell": String(meta.sendCellMS), "videoCell": String(meta.videoCellMS),
+                                   "enterFrom": meta.enterFrom]
+        DYLiveModel.log("DDSEND comment meta send=\(meta.sendCellMS) video=\(meta.videoCellMS) from=\(meta.enterFrom)")
         let operationID = UUID().uuidString
         DYLiveModel.log("DDSEND comment op=\(operationID) phase=prepare")
         // 原生直发（纯文字/回复）：自己签 a_bogus + 登录票据，不等签名页 SDK。
         // 只有「确定没发出去」才回落网页；明确拒绝、结果不明都不再发第二次。
+        // 网页登录的会话不直发：App 自签直发评论连续第 4 条必被 403 并作废登录，评论只走签名页
         if image == nil, DYNative.enabled, DYNative.writeEnabled {
+            DYLiveModel.log("DDSEND comment op=\(operationID) phase=native-start session=\(DYNativeTicket.hasTicket ? "native-login" : "web-login")")
             let identity = try? await selfProfile()
             let t0 = Date().timeIntervalSince1970
             switch await DYNative.publishComment(awemeID, text: text, replyID: replyID, replyToReplyID: replyToReplyID,
-                                                 ticketWeb: web, op: operationID) {
+                                                 meta: meta, ticketWeb: web, op: operationID) {
             case .sent(let c):
                 DYLiveModel.log("DDSEND comment op=\(operationID) phase=acknowledged via=native")
                 return c
@@ -365,7 +375,7 @@ extension DouyinBridge {
                 case .passed:
                     if DYNativeTicket.hasTicket { await DYCookieJar.shared.pullFromWebKit(tag: "comment") }
                     switch await DYNative.publishComment(awemeID, text: text, replyID: replyID, replyToReplyID: replyToReplyID,
-                                                         ticketWeb: web, op: operationID) {
+                                                         meta: meta, ticketWeb: web, op: operationID) {
                     case .sent(let c):
                         DYLiveModel.log("DDSEND comment op=\(operationID) phase=acknowledged via=native-after-verify")
                         return c
@@ -600,14 +610,20 @@ extension DouyinBridge {
     const fp = ck('s_v_web_id') || ck('verifyFp');
     const ident = { msToken: ck('msToken'), webid: ck('webid'), verifyFp: fp, fp: fp };
     const haveIdent = Object.keys(ident).filter(k => ident[k]).join(',');
-    const P = q(Object.assign({ app_name: 'aweme', enter_from: 'video_detail', previous_page: 'video_detail' }, ident));
-    const body = new URLSearchParams({ aweme_id: id, text: text, text_extra: '[]', comment_send_celltime: '0', comment_video_celltime: '0' });
+    // 来源页跟 referer 一致：推荐页 recommend，其余（视频页等）video_detail
+    const loc = typeof location !== 'undefined' ? location : null;
+    const autoFrom = (loc && loc.pathname === '/' && /recommend=1/.test(loc.search)) ? 'recommend' : 'video_detail';
+    const from = (typeof enterFrom !== 'undefined' && typeof enterFrom === 'string' && enterFrom) ? enterFrom : autoFrom;
+    const P = q(Object.assign({ app_name: 'aweme', enter_from: from, previous_page: from }, ident));
+    // 字段与顺序照官方网页客户端：两个耗时报真实毫秒，粘贴标记与排序标记每条都带
+    const body = new URLSearchParams({ aweme_id: id, comment_send_celltime: String((typeof sendCell !== 'undefined' && sendCell) || '0'),
+                                       comment_video_celltime: String((typeof videoCell !== 'undefined' && videoCell) || '0'),
+                                       one_level_comment_rank: '-1', paste_edit_method: 'non_paste', text: text, text_extra: '[]' });
     if (reply && reply !== '0') { body.set('reply_id', reply); body.set('reply_to_reply_id', (replyTo && replyTo !== '0') ? replyTo : '0'); }
     // 带图：网页评论框传完图后往 body 里多放这几个字段；不带图时请求形状不变
     const hasImage = typeof imgUri === 'string' && imgUri !== '';
     if (hasImage) {
       body.set('image_uri_list', imgUri); body.set('image_widths', imgW); body.set('image_heights', imgH); body.set('image_formats', imgFmt);
-      body.set('paste_edit_method', 'non_paste'); body.set('one_level_comment_rank', '-1');
     }
     // 等安全 SDK 挂钩完成再发；x-secsdk-csrf-token: DOWNGRADE 是网页版写接口的 CSRF 降档标记
     const sdk = typeof sdkReady === 'function' ? await sdkReady(6000) : false;
@@ -843,7 +859,8 @@ extension DouyinBridge {
       images: ddImages(c), sticker: ddSticker(c),
       uid: ddStableID(c.user && c.user.uid),
       parent: ddStableID(c.reply_id),
-      replyTo: ddStableID(c.reply_to_reply_id) }));
+      replyTo: ddStableID(c.reply_to_reply_id),
+      replyToName: c.reply_to_username || null }));
     return JSON.stringify({ status: r.s, items, cursor: d.cursor || 0, hasMore: !!d.has_more, msg: null });
     """#
 }
@@ -1059,6 +1076,8 @@ struct DYDanmakuLayer: View {
     let clock: DYDanmakuClock
     let topInset: CGFloat
     @AppStorage(DYDanmakuPolicy.densityKey) private var densityRaw = DYDanmakuPolicy.Density.standard.rawValue
+    @AppStorage(DYDanmakuStyle.fontSizeKey) private var fontSizeSetting = DYDanmakuStyle.defaultFontSize
+    @AppStorage(DYDanmakuStyle.opacityKey) private var opacitySetting = DYDanmakuStyle.defaultOpacity
     private let deduplicate = DYDanmakuPolicy.deduplicate
 
     private var renderItems: [DYDanmaku] {
@@ -1073,12 +1092,16 @@ struct DYDanmakuLayer: View {
     var body: some View {
         GeometryReader { g in
             let density = DYDanmakuPolicy.Density(rawValue: densityRaw) ?? .standard
-            let region = DYDanmakuPolicy.region(height: g.size.height, topInset: topInset, density: density)
+            // 全出血容器可能报 0 安全区，弹幕会从标题栏里开始；取窗口安全区兜底，避开灵动岛和标题栏
+            let region = DYDanmakuPolicy.region(height: g.size.height,
+                                                topInset: max(topInset, DYDuoMetrics.windowSafeTop),
+                                                density: density)
             // 字号变大后轨道变高：按新行高重算这块区域能放几条轨道
             let lanes = min(density.maxLanes, Int(max(0, (region.bottom - region.top) / DYDanmakuStyle.laneHeight)))
             DYDanmakuLiveSurface(items: renderItems, clock: clock, regionTop: region.top,
                                  regionHeight: max(0, region.bottom - region.top), lanes: lanes,
-                                 density: density, deduplicate: deduplicate)
+                                 density: density, deduplicate: deduplicate,
+                                 fontSize: CGFloat(fontSizeSetting), opacity: CGFloat(opacitySetting))
                 .frame(width: g.size.width, height: g.size.height)
         }
         .allowsHitTesting(false)
@@ -1093,7 +1116,7 @@ enum DYSaver {
         case denied, noURL
         var errorDescription: String? {
             switch self {
-            case .denied: "没有相册权限：设置 → DouDuo → 照片 → 允许添加"
+            case .denied: "没有相册权限：设置 → 抖多 → 照片 → 允许添加"
             case .noURL: "这条没有可下载的地址"
             }
         }
@@ -1521,6 +1544,7 @@ struct DYListPlayer: View {
                 return
             }
             preloader.update(playback.items, current: i)
+            noteItemsWatched(playback.items)
             // 不再预解首帧：界面已不用首帧图顶替，省 CPU 和解码
             loadOlderIfNeeded(around: i)
             if i >= playback.items.count - 4, let loadMore, !playback.loadingMore {
@@ -1528,6 +1552,7 @@ struct DYListPlayer: View {
                 Task {
                     let more = await loadMore()
                     playback.mergeIncoming(more, prepend: false)
+                    noteItemsWatched(more)
                     playback.loadingMore = false
                 }
             }
@@ -1535,6 +1560,7 @@ struct DYListPlayer: View {
         .onAppear {
             if !offlineLibrary, let i = playback.items.firstIndex(where: { $0.id == playback.currentID }) {
                 preloader.update(playback.items, current: i)
+                noteItemsWatched(playback.items)
                 loadOlderIfNeeded(around: i)
             }
         }
@@ -1604,10 +1630,10 @@ struct DYListPlayer: View {
             onDoubleTap: { toggleLike(item.id, force: true) },
             onComments: { if requireConnection() { showComments.toggle() } },
             onSearch: { if requireConnection() {
-                DYSearchSession.transition { showComments = false; searchSession = DYSearchSession() }
+                DYSearchSession.transition { showComments = false; searchSession = DYSearchSession(context: item) }
             } },
             onAuthor: { if requireConnection() {
-                if presentsAuthor { authorSheet = item.author } else { onAuthor(item) }
+                if presentsAuthor { openAuthor(item.author) } else { onAuthor(item) }
             } },
             onSavePosition: {
                 guard $0.isFinite, $0 >= 0 else { return }
@@ -1656,6 +1682,14 @@ struct DYListPlayer: View {
         if !DYPagerAdvance.request(from: from, to: to) { withAnimation { playback.currentID = to } }
     }
 
+    /// 这个播放器里的视频（搜索结果、作者作品等）不是推荐流的「待看」：缓存入库时就记成已看，
+    /// 下次启动不会被当成秒开池塞回推荐。
+    private func noteItemsWatched(_ list: [DYAweme]) {
+        guard !offlineLibrary else { return }
+        let ids = list.map(\.id)
+        Task { await DYVideoCache.shared.markListWatched(ids) }
+    }
+
     @MainActor private func loadOlderIfNeeded(around i: Int) {
         guard !offlineLibrary, i <= 3, let loadOlder, !playback.loadingOlder else { return }
         playback.loadingOlder = true
@@ -1682,6 +1716,20 @@ struct DYListPlayer: View {
             playback.loadingMore = false
             if let j = playback.items.firstIndex(where: { $0.id == id }), j + 1 < playback.items.count {
                 advance(from: id, to: playback.items[j + 1].id)
+            }
+        }
+    }
+
+    /// 作品被作者隐藏时没有完整作者资料：有 sec_uid 直接开，只有 uid 的先补 sec_uid，补不到才提示
+    private func openAuthor(_ author: DYAweme.Author) {
+        if author.secUid?.isEmpty == false { authorSheet = author; return }
+        Task { @MainActor in
+            if let resolved = await bridge.resolveAuthorSec(author) {
+                DYLiveModel.log("DDAUTHOR resolved sec by uid")
+                authorSheet = resolved
+            } else {
+                DYLiveModel.log("DDAUTHOR resolve sec failed uid=\(author.uid?.isEmpty == false) name=\(!author.name.isEmpty)")
+                show("暂时无法获取作者信息")
             }
         }
     }
@@ -2053,6 +2101,9 @@ struct DYSearchScreen: View {
     @AppStorage("douyin_search_history_v1") private var historyRaw = ""
 
     private var history: [String] { historyRaw.split(separator: "\n").map(String.init) }
+    /// 搜索历史默认只露 6 条，多了点「展开」
+    @State private var historyExpanded = false
+    private static let historyFold = 6
 
     var body: some View {
         NavigationStack {
@@ -2070,11 +2121,11 @@ struct DYSearchScreen: View {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").foregroundStyle(Color.primary.opacity(0.6))
                         .fixedSize().accessibilityHidden(true)
-                    TextField("", text: $state.keyword, prompt: Text("搜索视频").foregroundStyle(Color.primary.opacity(0.45)))
+                    TextField("", text: $state.keyword, prompt: Text(state.hint ?? "搜索视频").foregroundStyle(Color.primary.opacity(0.45)))
                         .foregroundStyle(Color.primary)
                         .focused($focused)
                         .submitLabel(.search)
-                        .onSubmit { run(state.keyword) }
+                        .onSubmit { submit() }
                         .accessibilityIdentifier("douyin.search.field")
                     if !state.keyword.isEmpty {
                         Button { state.keyword = ""; state.lastRun = ""; state.model = nil; focused = true } label: {
@@ -2087,7 +2138,7 @@ struct DYSearchScreen: View {
                 }
                 .padding(.horizontal, 12).frame(height: 38)
                 .background(Capsule().fill(Color.primary.opacity(0.12)))
-                Button("搜索") { run(state.keyword) }.foregroundStyle(Color.primary).font(.subheadline.weight(.semibold))
+                Button("搜索") { submit() }.foregroundStyle(Color.primary).font(.subheadline.weight(.semibold))
                     .accessibilityIdentifier("douyin.search.submit")
                     .fixedSize(horizontal: true, vertical: false)
             }
@@ -2116,10 +2167,24 @@ struct DYSearchScreen: View {
                             HStack {
                                 Text("搜索历史").font(.subheadline.weight(.semibold)).foregroundStyle(Color.primary)
                                 Spacer()
-                                Button("清空") { historyRaw = "" }.font(.caption).foregroundStyle(Color.primary.opacity(0.6))
+                                if history.count > Self.historyFold {
+                                    Button {
+                                        withAnimation(.snappy(duration: 0.2)) { historyExpanded.toggle() }
+                                    } label: {
+                                        HStack(spacing: 3) {
+                                            Text(historyExpanded ? "收起" : "展开")
+                                            Image(systemName: historyExpanded ? "chevron.up" : "chevron.down")
+                                                .font(.system(size: 9, weight: .semibold))
+                                        }
+                                    }
+                                    .font(.caption).foregroundStyle(Color.primary.opacity(0.6))
+                                    .accessibilityIdentifier("douyin.search.history.expand")
+                                    Text("·").font(.caption).foregroundStyle(Color.primary.opacity(0.3))
+                                }
+                                Button("清空") { historyRaw = ""; historyExpanded = false }.font(.caption).foregroundStyle(Color.primary.opacity(0.6))
                             }
                             .padding(16)
-                            FlowTags(tags: history) { w in state.keyword = w; run(w) }
+                            FlowTags(tags: historyExpanded ? history : Array(history.prefix(Self.historyFold))) { w in state.keyword = w; run(w) }
                                 .padding(.horizontal, 16)
                         }
                         if !state.hot.isEmpty && (state.suggestions.isEmpty || state.keyword.isEmpty) {
@@ -2131,6 +2196,14 @@ struct DYSearchScreen: View {
             }
         }
         .background(Color.ddBackground.ignoresSafeArea())
+        .task {
+            // 按点搜索时那条视频猜要搜的词（抖音给这条视频的相关搜索第一个），只放进搜索框当暗字
+            guard state.hint == nil, state.initialQuery.isEmpty, let item = state.context else { return }
+            let words = await bridge.relatedSearch(for: item)
+            guard !Task.isCancelled, let first = words.first else { return }
+            state.hint = first
+            DYLiveModel.log("DDSEARCHHINT \(item.id.suffix(6)) n=\(words.count)")
+        }
         .task {
             guard state.hot.isEmpty else { return }
             #if DEBUG
@@ -2307,6 +2380,12 @@ struct DYSearchScreen: View {
         .padding(.bottom, 24)
     }
 
+    /// 搜索框空着时，键盘「搜索」和右边「搜索」按钮都搜暗字（按当前视频猜的词）
+    private func submit() {
+        let typed = state.keyword.trimmingCharacters(in: .whitespaces)
+        run(typed.isEmpty ? (state.hint ?? "") : typed)
+    }
+
     private func run(_ word: String) {
         let w = word.trimmingCharacters(in: .whitespaces)
         guard !w.isEmpty else { return }
@@ -2451,20 +2530,20 @@ struct DYMineScreen: View {
         NavigationStack {
             content
                 // 左缘右滑返回（和左上「返回」同条件：经典模式下「我的」是底部 Tab，没有上一层）
-                .dyEdgeBack(enabled: !embedded && chromeModeRaw != DDChromeMode.duoClassic.rawValue) { dismiss() }
+                .dyEdgeBack(enabled: !embedded && !DDChromeMode.isClassic(chromeModeRaw)) { dismiss() }
                 .modifier(DYSystemTabBar())
                 .navigationTitle(user?.name ?? "我的")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar(embedded ? .hidden : .automatic, for: .navigationBar)
                 .toolbar {
-                    if !embedded && chromeModeRaw != DDChromeMode.duoClassic.rawValue {
+                    if !embedded && !DDChromeMode.isClassic(chromeModeRaw) {
                         ToolbarItem(placement: .navigation) { Button("返回", systemImage: "chevron.backward") { dismiss() } }
                     }
                     // 嵌在信息页（简洁 / 极简）时「账号」在右侧栏，顶栏不放，免得跟返回键挤在一起
                     if !embedded {
                         ToolbarItem(placement: .primaryAction) {
                             Button("账号", systemImage: "person.2.circle") { showAccounts = true }
-                                .accessibilityIdentifier("douyin.mine.accounts")
+                                .accessibilityIdentifier("douyin.mine.accounts.toolbar")
                         }
                     }
                 }
@@ -2513,6 +2592,8 @@ struct DYMineScreen: View {
             let u = try await bridge.selfProfile()
             user = u; userErr = nil
             Self.cachedUser = u
+            // 作品 / 喜欢列表按 sec_uid 拉：以刚读到的当前账号为准
+            bridge.selfSecCache = u.secUid
             await DYAccountStore.shared.remember(u)   // 登录过的账号存起来，之后可直接切换
         } catch {
             // 有缓存资料时网络抖一下不顶掉页面
@@ -2943,7 +3024,8 @@ struct DYMineScreen: View {
         if let u = user {
             DYUserHeader(user: u,
                          onFollowing: { relations = DYRelationsTarget(kind: .following, user: u) },
-                         onFollowers: { relations = DYRelationsTarget(kind: .followers, user: u) })
+                         onFollowers: { relations = DYRelationsTarget(kind: .followers, user: u) },
+                         onAccounts: { showAccounts = true })
         } else if let e = userErr {
             VStack(spacing: 10) {
                 Text(e.contains("未登录") ? "还没登录抖音" : e).foregroundStyle(Color.primary.opacity(0.8)).font(.subheadline)
@@ -2975,6 +3057,7 @@ private struct DYMineList: View {
 /// 「我的」页顶部封面。没有 URL、URL 无效或图片失败时不画这层，页面仍是原来的黑底。
 private struct DYSelfProfileBackdrop: View {
     let cover: String?
+    @Environment(\.dyTrailingColumnClaimed) private var trailingClaimed
 
     private var url: URL? {
         guard let cover, !cover.isEmpty, let url = URL(string: cover),
@@ -2989,7 +3072,9 @@ private struct DYSelfProfileBackdrop: View {
             // 右边就画出容器、盖到右侧栏那一列（合屏时最明显）。顶部仍延伸到状态栏。
             GeometryReader { geo in
                 let inset = geo.safeAreaInsets
-                let width = max(0, geo.size.width - inset.leading - inset.trailing)
+                // 概念模式信息页把右侧系统竖栏那一列也给了内容区：那时右侧安全区是有意占用的，不能再扣，
+                // 否则封面只铺到原来的位置，跟下面的内容错开一截
+                let width = max(0, geo.size.width - inset.leading - (trailingClaimed ? 0 : inset.trailing))
                 CachedAsyncImage(url: url, thumbnailMaxPixel: 1600) { image in
                     image.resizable().scaledToFill()
                         .frame(width: width, height: 240)
@@ -3019,6 +3104,8 @@ struct DYUserHeader: View {
     /// 「关注 / 粉丝」数字可点（传了回调才显示为按钮）；不传保持纯展示，作者页不受影响
     var onFollowing: (() -> Void)? = nil
     var onFollowers: (() -> Void)? = nil
+    /// 自己的主页：名字旁加倒三角，点开账号管理（同官方 App）
+    var onAccounts: (() -> Void)? = nil
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 14) {
@@ -3026,7 +3113,24 @@ struct DYUserHeader: View {
                     placeholder: { Color.primary.opacity(0.1) }
                     .frame(width: 72, height: 72).clipShape(Circle())
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(user.name).font(.title3.weight(.bold)).foregroundStyle(Color.primary)
+                    if let onAccounts {
+                        Button(action: onAccounts) {
+                            HStack(spacing: 8) {
+                                Text(user.name).font(.title3.weight(.bold)).foregroundStyle(Color.primary)
+                                Image(systemName: "arrowtriangle.down.fill")
+                                    .font(.system(size: 8, weight: .bold))
+                                    .foregroundStyle(Color.primary.opacity(0.7))
+                                    .frame(width: 20, height: 20)
+                                    .background(Color.primary.opacity(0.1), in: Circle())
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(user.name)，切换账号")
+                        .accessibilityIdentifier("douyin.mine.accounts")
+                    } else {
+                        Text(user.name).font(.title3.weight(.bold)).foregroundStyle(Color.primary)
+                    }
                     if let ip = user.ip, !ip.isEmpty {
                         Text(ip).font(.caption).foregroundStyle(Color.primary.opacity(0.55))
                     }
@@ -3340,10 +3444,17 @@ private struct DYAuthorPlay: Identifiable {
 
 // MARK: - 关注流
 
+extension Notification.Name {
+    /// 已在关注页时再次点顶部「关注」：不新增刷新按钮，直接重拉第一页。
+    static let dyRefreshFollowFeed = Notification.Name("dyRefreshFollowFeed")
+}
+
 struct DYFollowFeed: View {
     @ObservedObject var bridge: DouyinBridge
     let insets: EdgeInsets
     let active: Bool
+    /// 跟推荐流共用预热池：从推荐切到关注时，后面 5 条已经建好，不用重新预热。
+    var sharedPreloader: DYPreloader? = nil
     let onAuthor: (DYAweme) -> Void
     let onLogin: () -> Void
     let onToast: (String) -> Void
@@ -3363,7 +3474,8 @@ struct DYFollowFeed: View {
     private var currentID: Binding<String?> { preservedSelection ?? $ownedID }
     /// 同上：滚动位置与「当前条」分开，停住才切当前条
     @State private var scrollPos: String?
-    @State private var preloader = DYPreloader()
+    @State private var ownedPreloader = DYPreloader()
+    private var preloader: DYPreloader { sharedPreloader ?? ownedPreloader }
     @State private var resume: [String: Double] = [:]
     @State private var likedState: [String: Bool] = [:]
     @State private var collected: Set<String> = []
@@ -3420,6 +3532,13 @@ struct DYFollowFeed: View {
                 .scrollPosition(id: $scrollPos, anchor: .center)
                 .onAppear { scrollPos = currentID.wrappedValue }
                 .onChange(of: currentID.wrappedValue) { _, new in if scrollPos != new { scrollPos = new } }
+                // 兜底：分页代理偶尔没回调 didSettle，滚动已经停在新一页但 currentID 还是旧的，
+                // 那一页就永远 active=false（黑屏、拖进度条不播）。以 scrollPos 为准补一次。
+                .onChange(of: scrollPos) { _, new in
+                    guard let new, m.items.contains(where: { $0.id == new }),
+                          currentID.wrappedValue != new else { return }
+                    currentID.wrappedValue = new
+                }
                 .scrollIndicators(.hidden)
                 .ignoresSafeArea()
             }
@@ -3446,6 +3565,8 @@ struct DYFollowFeed: View {
             onShowRecommendations?()
         })
         .task {
+            // 进关注页先收掉可能残留的沉浸/清屏状态，保证顶部页签和右侧按钮都在。
+            DYImmersiveState.shared.on = false
             #if DEBUG
             // Exercise the real following player without requiring an account.
             if ProcessInfo.processInfo.environment["DOUDUO_COMMENT_ENTRY"] == "follow",
@@ -3456,6 +3577,8 @@ struct DYFollowFeed: View {
             }
             #endif
             if m.items.isEmpty { await m.loadMore() }
+            // 进关注就把第二页也拉回来：原来要划到第 5 条才补，前几条滑动时常常还没下一条可播。
+            if m.hasMore { Task { await m.loadMore() } }
             let restored = DYFollowFeedSelection.restored(preserved: currentID.wrappedValue, ids: m.items.map(\.id))
             if currentID.wrappedValue != restored { currentID.wrappedValue = restored }
         }
@@ -3463,10 +3586,37 @@ struct DYFollowFeed: View {
             if new == nil, let old, m.items.contains(where: { $0.id == old }) { currentID.wrappedValue = old; return }
             guard let i = m.items.firstIndex(where: { $0.id == new }) else { return }
             preloader.update(m.items, current: i)
-            if i >= m.items.count - 4 { Task { await m.loadMore() } }
+            // 跟推荐流一样更新本地缓存的聚焦：后面几条按设置整条/开头预下，
+            // 关注流以前漏了这一步，划到下一条只能现下，所以比推荐流卡。
+            let current = m.items[i]
+            let ahead = Array(m.items.dropFirst(i + 1))
+            Task {
+                await DYVideoCache.shared.markWatched(current.id)
+                await DYVideoCache.shared.focus(current: current, ahead: ahead)
+            }
+            // 当前条没有可播地址（接口偶尔只给封面）：补拉详情换上新地址，否则这条永远转圈。
+            if current.play == nil, current.images.isEmpty {
+                Task {
+                    guard let fresh = try? await bridge.awemeDetail(current.id), fresh.play != nil,
+                          let j = m.items.firstIndex(where: { $0.id == current.id }) else { return }
+                    m.items[j] = fresh
+                }
+            }
+            // 跟推荐流同一阈值：后面不足 6 条就补，快划时不会等到只剩 4 条才拉。
+            if i >= m.items.count - 6 { Task { await m.loadMore() } }
+        }
+        // 再次点顶部「关注」= 手动刷新；不需要额外按钮。
+        .onReceive(NotificationCenter.default.publisher(for: .dyRefreshFollowFeed)) { _ in
+            Task { await refreshFollow() }
+        }
+        // 用户在看得见但不是当前条的页面上拖了进度条：把它切成当前条，松手才会真的播。
+        .onReceive(NotificationCenter.default.publisher(for: .dyRequestActivateVideo)) { note in
+            guard let id = note.object as? String, m.items.contains(where: { $0.id == id }),
+                  currentID.wrappedValue != id else { return }
+            currentID.wrappedValue = id
         }
         // 关注页只放关注作品。关注主播开播统一走直播页的「我的关注」。
-        .onChange(of: active) { _, a in if !a { preloader.clear() } }
+        .onChange(of: active) { _, a in if !a, sharedPreloader == nil { ownedPreloader.clear() } }
         .onReceive(DYLikeSyncCenter.shared.$lastChange) { change in
             if let change {
                 likedState[change.id] = change.liked
@@ -3477,7 +3627,22 @@ struct DYFollowFeed: View {
                 likedState.removeAll()
             }
         }
-        .onDisappear { preloader.clear() }
+        .onDisappear { if sharedPreloader == nil { ownedPreloader.clear() } }
+    }
+
+    /// 重拉关注第一页：旧列表先留着，拉到了再替换；失败的提示由模型自己留存。
+    private func refreshFollow() async {
+        let m = list.model(bridge)
+        guard !m.loading else { return }
+        onToast("正在刷新关注…")
+        await m.refresh(explicit: true)
+        guard !Task.isCancelled, !m.items.isEmpty else { return }
+        if let id = currentID.wrappedValue, m.items.contains(where: { $0.id == id }) {
+            // 还在列表里就停在原视频，不打断播放
+        } else {
+            currentID.wrappedValue = m.items.first?.id
+        }
+        onToast("关注已刷新")
     }
 
     private func like(_ id: String, force: Bool?) {
@@ -3622,3 +3787,8 @@ private struct DYSelfProfileBackdropPreview: View {
 
 }
 #endif
+
+extension EnvironmentValues {
+    /// 外层已经把右侧安全区（系统竖栏那一列）划给内容区用：子视图别再按 safeAreaInsets.trailing 往回缩
+    @Entry var dyTrailingColumnClaimed = false
+}

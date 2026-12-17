@@ -107,7 +107,7 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
         }
         Task { [weak self] in
             let logged = await DYNativeCookies.loggedIn()
-            let ok = DYNative.enabled && logged
+            let ok = DYNative.enabled && DYNative.liveWriteEnabled && logged
             guard let self, self.room == webRid else { return }
             self.canSendNatively = ok
         }
@@ -118,7 +118,7 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
         guard let targetRoom = room else { return "评论区连接中，请稍后再试" }
         let token = generation
         // 先走原生直发（跟发评论同一套签名），失败再回到网页里由官方编辑器提交
-        if DYNative.enabled, let rid = await resolveNativeRoomID() {
+        if DYNative.enabled, DYNative.liveWriteEnabled, let rid = await resolveNativeRoomID() {
             let outcome = await DYNative.sendLiveChat(roomID: rid, webRID: targetRoom, content: text)
             guard room == targetRoom, generation == token else {
                 return "直播间已切换，原发言结果未确认，请勿连续重发"
@@ -158,6 +158,121 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
             return "直播网页执行失败，发言结果未确认，请勿连续重发"
         }
     }
+
+    /// 直播间点赞（双击屏幕）。官网同款：连点不限次数，点一下记一个、短暂攒一下合并成 count 一起发（官网 count 就是这么来的）。
+    /// 每次双击都立刻返回，不等网络；点赞本身没有文字内容，发失败也只是少几个赞，所以：
+    /// 失败一律静默（房间号还没取到、平台说手速太快、结果不明都不弹、不重发），只有明确没登录才提示一次。
+    private var pendingLikes = 0
+    private var likeFlushTask: Task<Void, Never>?
+    private var likeBusy = false
+    private var loginHintShownFor: String?
+    /// 返回需要给用户看的提示（目前只有未登录）；其余情况返回 nil。
+    func like() async -> String? {
+        guard let targetRoom = room else { return nil }
+        pendingLikes += 1
+        scheduleLikeFlush(for: targetRoom)
+        if (await DYNativeCookies.load()).map["sessionid"].map({ $0.isEmpty }) ?? true {
+            guard loginHintShownFor != targetRoom else { return nil }
+            loginHintShownFor = targetRoom
+            return "点赞需要先登录"
+        }
+        return nil
+    }
+
+    /// 攒 0.35 秒内的点击合成一次请求；正在发的话，新的点击留到上一次结束后再发，不并发、不丢。
+    private func scheduleLikeFlush(for targetRoom: String) {
+        guard likeFlushTask == nil, !likeBusy else { return }
+        likeFlushTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            await self?.flushLikes(for: targetRoom)
+        }
+    }
+
+    private func flushLikes(for targetRoom: String) async {
+        likeFlushTask = nil
+        guard room == targetRoom else { pendingLikes = 0; return }
+        let count = min(pendingLikes, 15)   // 官网单次也有上限；超出的丢弃，不攒成大包触发风控
+        pendingLikes = 0
+        guard count > 0 else { return }
+        likeBusy = true
+        defer {
+            likeBusy = false
+            if pendingLikes > 0, room == targetRoom { scheduleLikeFlush(for: targetRoom) }
+        }
+        let token = generation
+        guard DYNative.enabled, DYNative.liveWriteEnabled else {
+            // 原生直连点赞会作废登录：改在后台官网直播间里双击播放器（官方点赞入口），等官方点赞请求的回包确认
+            await likeViaWeb(count: count, targetRoom: targetRoom, token: token)
+            return
+        }
+        // 房间号取不到就多等几轮（页面刚重载 / 刚进房时 SSR 还没写好），仍取不到就静默放弃，不弹窗
+        var rid: String?
+        for _ in 0..<6 {
+            rid = await resolveNativeRoomID()
+            if rid != nil || room != targetRoom { break }
+            try? await Task.sleep(nanoseconds: 400_000_000)
+        }
+        guard let rid, room == targetRoom, generation == token else {
+            DYLiveModel.log("DDLIKE live state=skipped why=no-room-id count=\(count)")
+            return
+        }
+        let outcome = await DYNative.sendLiveLike(roomID: rid, webRID: targetRoom, count: count)
+        switch outcome {
+        case .liked: DYLiveModel.log("DDLIKE live state=liked count=\(count)")
+        case .rejected(let code, let msg): DYLiveModel.log("DDLIKE live state=rejected code=\(code) count=\(count) message=\(msg ?? "-")")
+        case .unknown(let why): DYLiveModel.log("DDLIKE live state=unknown count=\(count) why=\(why)")
+        case .unavailable(let why): DYLiveModel.log("DDLIKE live state=unavailable count=\(count) why=\(why)")
+        }
+    }
+
+    /// 官网直播间点赞：播放器上的 #LikeLayout 层就是官方双击点赞入口（连点 500ms 内每下记一个赞）。
+    /// 不重发；结果看页面自己发出的 /webcast/room/like/ 回包。
+    private func likeViaWeb(count: Int, targetRoom: String, token: UUID) async {
+        let raw = try? await web.callAsyncJavaScript(Self.webLikeJS, arguments: ["count": count], contentWorld: .page)
+        guard room == targetRoom, generation == token else { return }
+        guard let s = raw as? String, let d = s.data(using: .utf8),
+              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+            DYLiveModel.log("DDLIKE live via=web state=js-error count=\(count)"); return
+        }
+        DYLiveModel.log("DDLIKE live via=web state=\(o["state"] ?? "-") count=\(count) req=\(o["req"] ?? 0) codes=\(o["codes"] ?? "-")")
+    }
+
+    static let webLikeJS = #"""
+    const layer = document.querySelector('#LikeLayout > div');
+    if (!layer) return JSON.stringify({ state: 'no-layer' });
+    const text = (document.body && document.body.innerText) || '';
+    if (/登录后即可点赞|需先登录/.test(text)) return JSON.stringify({ state: 'login' });
+    if (!window.__ddLikeHook) {
+      window.__ddLikeHook = true; window.__ddLikeLog = [];
+      const rec = (status, body) => { let code = -1; try { code = JSON.parse(body).status_code } catch (e) {} window.__ddLikeLog.push({ status, code }); };
+      const open = XMLHttpRequest.prototype.open, send = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function (m, u) { this.__ddLike = /\/webcast\/room\/like\//.test(String(u)); return open.apply(this, arguments); };
+      XMLHttpRequest.prototype.send = function () {
+        if (this.__ddLike) this.addEventListener('loadend', () => { let b = ''; try { b = this.responseType === '' || this.responseType === 'text' ? this.responseText : '' } catch (e) {} rec(this.status, b); });
+        return send.apply(this, arguments);
+      };
+      const f = window.fetch;
+      window.fetch = function (u, i) {
+        const p = f.apply(this, arguments);
+        if (/\/webcast\/room\/like\//.test(String(u && u.url || u))) p.then(r => r.clone().text().then(b => rec(r.status, b))).catch(() => rec(-1, ''));
+        return p;
+      };
+    }
+    const start = window.__ddLikeLog.length;
+    const r = layer.getBoundingClientRect();
+    const click = () => layer.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0,
+      clientX: r.x + r.width * (0.35 + Math.random() * 0.3), clientY: r.y + r.height * (0.35 + Math.random() * 0.3) }));
+    const sleep = ms => new Promise(z => setTimeout(z, ms));
+    click();
+    for (let i = 0; i < count; i++) { await sleep(110 + Math.floor(Math.random() * 60)); click(); }
+    for (let i = 0; i < 30 && window.__ddLikeLog.length === start; i++) await sleep(100);
+    await sleep(300);
+    const got = window.__ddLikeLog.slice(start);
+    if (/登录后即可点赞/.test((document.body && document.body.innerText) || '')) return JSON.stringify({ state: 'login', req: got.length });
+    if (!got.length) return JSON.stringify({ state: 'unconfirmed', req: 0 });
+    const ok = got.every(x => x.status === 200 && (x.code === 0 || x.code === -1));
+    return JSON.stringify({ state: ok ? 'liked' : 'rejected', req: got.length, codes: got.map(x => x.status + ':' + x.code).join(',') });
+    """#
 
     /// 输入框状态：可用 / 还在加载 / 需要登录 / 被限制。
     /// 未登录时官网不渲染输入框，只在聊天区显示「需先登录，才能开始聊天」，光看有没有输入框会误判成「连接中」。
@@ -373,6 +488,18 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
     private func resolveNativeRoomID() async -> String? {
         guard let webRid = room else { return nil }
         if nativeRoomFor == webRid, let id = nativeRoomID, !id.isEmpty { return id }
+        // 原生开关：从匿名进房接口拿数字 room_id（不带登录、约 0.4 秒），不用等直播网页加载
+        if DYNativeSwitch.liveRoomID.on {
+            let t0 = Date()
+            if let s = await DYLiveEnterClient.streams(webRid: webRid), !s.id.isEmpty {
+                guard room == webRid else { return nil }
+                nativeRoomID = s.id
+                nativeRoomFor = webRid
+                DYLiveModel.log("DDLIVECHAT room-id via=native ms=\(Int(Date().timeIntervalSince(t0) * 1000))")
+                return s.id
+            }
+            DYLiveModel.log("DDLIVECHAT room-id native miss fallback=page")
+        }
         // 页面刚打开时 SSR 状态可能还没写好：能原生直发就多等几轮，别让用户为了一个 id 去等输入框
         let attempts = canSendNatively ? 10 : 1
         for attempt in 0..<attempts {
@@ -558,7 +685,7 @@ struct DYLiveChatOverlay: View {
     /// 一行大约多高（15pt 字 + 上下内边距 + 行距），按官方截图量的
     static let rowHeight: CGFloat = 30
     @ObservedObject private var emoji = DYEmojiStore.shared
-    private static let nameColor = Color(red: 0.6, green: 0.85, blue: 1.0)
+    static let nameColor = Color(red: 0.6, green: 0.85, blue: 1.0)
     private static let giftColor = Color(red: 1.0, green: 0.82, blue: 0.45)
 
     var body: some View {

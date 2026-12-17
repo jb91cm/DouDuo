@@ -1,4 +1,4 @@
-// DouDuo：抖音第三方客户端。数据走抖音网页端接口，界面 / 播放全原生。
+// 抖多：抖音第三方客户端。数据走抖音网页端接口，界面 / 播放全原生。
 // - 一个看不见的 WKWebView（电脑版 UA）挂在抖音页面上，只当「签名代理」：在页面里发 XHR，
 //   抖音自己的安全 SDK 自动补 a_bogus 等签名，签名算法跟着官方更新走，我们不用逆向。
 // - 登录态与「网页版」共用 WKWebsiteDataStore.default()，在网页版登录后原生模式即带账号。
@@ -36,6 +36,8 @@ struct DYAweme: Identifiable, Codable, Equatable, Sendable {
     var q: String? = nil
     let cover: String?
     let images: [String]
+    /// 实况照片：与 images 一一对应的短视频地址，非实况的那张为空串；整组都不是实况时为 nil
+    var liveVideos: [String]? = nil
     let author: Author
     let stats: Stats
     let music: String
@@ -205,6 +207,8 @@ struct DYComment: Identifiable, Decodable, Equatable {
     /// 稳定作者 UID 与精确被回复目标；缺字段时不得猜测送达。
     var uid: String? = nil
     var replyTo: String? = nil
+    /// 接口直接给的被回复者昵称（楼中楼回复他人时），目标没加载出来时兜底显示
+    var replyToName: String? = nil
 }
 
 /// 评论里的一张图：缩略图用于列表，原图用于点开全屏
@@ -336,7 +340,18 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         if let uid = author.uid, !uid.isEmpty { authorFollowStates[uid] = followed }
     }
     let web: WKWebView
-    private var readyWaiters: [CheckedContinuation<Void, Never>] = []
+    private final class ReadyWait {
+        let resume: () -> Void
+        var done = false
+        init(_ cont: CheckedContinuation<Void, Never>) { resume = { cont.resume() } }
+        func finish() {
+            guard !done else { return }
+            done = true
+            resume()
+        }
+    }
+    private var readyWaiters: [ReadyWait] = []
+    private var pageFailCount = 0
 
     private let startURL: URL
     private var liveContext: DouyinBridge?
@@ -390,9 +405,12 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         }
         #endif
         authorFollowStates = [:]
+        // 登录态可能已换成别的账号：自己的 sec_uid 下次用到时重新读
+        selfSecCache = nil
         followSessionCache.invalidate()
         followSession = followSessionCache.generation
         ready = false
+        pageFailCount = 0
         markSignPending()
         web.load(URLRequest(url: startURL))
         liveContext?.reload()
@@ -415,8 +433,8 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             guard let self else { return }
             self.ready = true
-            self.readyWaiters.forEach { $0.resume() }
-            self.readyWaiters.removeAll()
+            self.pageFailCount = 0
+            self.releaseReadyWaiters()
             // 签名 SDK 完全挂好（XHR + fetch 都被接管）后再把整页 DOM 清空：隐藏页面不再持续渲染
             // （真机上 WebContent 曾占约 43% 一个核，手机发烫）。
             // 以前固定 1.2 秒就清：SDK 的 fetch 挂钩还没装上就被清掉，之后评论 POST 一律 200 空回执（发不出去）。
@@ -436,6 +454,15 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
                 if hooked { await self.finishSigning(gen: gen) }
                 self.web.evaluateJavaScript(Self.quietPageJS) { r, _ in
                     DYLiveModel.log("DDQUIET \(r.map { String(describing: $0) } ?? "nil") hooked=\(hooked) \(state) \(self.startURL.host ?? "")")
+                }
+                if DDPerfExperiment.on("SIGNFREEZE") {
+                    self.web.evaluateJavaScript(DYChatWebSession.freezeJS) { r, _ in
+                        DYLiveModel.log("DDPERF signer freeze \(r.map { String(describing: $0) } ?? "nil")")
+                    }
+                }
+                if DDPerfExperiment.on("SIGNTINY") {
+                    self.web.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+                    DYLiveModel.log("DDPERF signer tiny")
                 }
             }
         }
@@ -582,9 +609,53 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         decisionHandler(["http", "https", "about", "blob", "data"].contains(s) ? .allow : .cancel)
     }
 
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        notePageLoadFailed(error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        notePageLoadFailed(error)
+    }
+
+    /// 首屏在权限弹窗期间失败时不要把 `waitReady` 挂死。取消（自己 reload 引起的 -999）忽略。
+    private func notePageLoadFailed(_ error: Error) {
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
+        DYLiveModel.log("DDPAGE fail code=\(ns.code) host=\(startURL.host ?? "")")
+        guard !ready else { return }
+        pageFailCount += 1
+        if pageFailCount >= 3 { releaseReadyWaiters() }
+    }
+
+    /// 签名页还没就绪就再载一次。授权回到前台后调用，避免第一次加载失败后一直等不到 ready。
+    func reloadIfStalled() {
+        guard !ready else { return }
+        pageFailCount = 0
+        ready = false
+        markSignPending()
+        web.load(URLRequest(url: startURL))
+        DYLiveModel.log("DDPAGE reload stalled host=\(startURL.host ?? "")")
+    }
+
+    private func releaseReadyWaiters() {
+        let waiting = readyWaiters
+        readyWaiters.removeAll()
+        waiting.forEach { $0.finish() }
+    }
+
     private func waitReady() async {
         if ready { return }
-        await withCheckedContinuation { readyWaiters.append($0) }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            let wait = ReadyWait(cont)
+            readyWaiters.append(wait)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(12))
+                guard let self, !wait.done else { return }
+                self.readyWaiters.removeAll { $0 === wait }
+                wait.finish()
+                DYLiveModel.log("DDPAGE wait-timeout host=\(self.startURL.host ?? "")")
+            }
+        }
     }
 
     /// 在抖音页面里发请求（页面 SDK 自动签名），JS 端把大 JSON 裁成精简结构再回传
@@ -644,7 +715,7 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
     }()
 
     /// 观看上报：跟网页版一样，起播时报播放(aweme/stats)、登录时写观看历史(history/write)。
-    /// 不上报，账号就学不到你在DouDuo里看了什么，推荐会和 App 越走越远。
+    /// 不上报，账号就学不到你在抖多里看了什么，推荐会和 App 越走越远。
     func reportWatch(_ a: DYAweme, preID: String?, preSeen: Bool) async {
         let d = try? await call(Self.watchJS, args: [
             "id": a.id, "type": String(a.awemeType ?? 0), "author": a.author.uid ?? "",
@@ -871,6 +942,12 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
 
     /// 是否已登录（登录后推荐流才跟着账号走）
     func isLoggedIn() async -> Bool {
+        // 原生开关：直接读共享 cookie 里的登录票据，不用等网页
+        if DYNativeSwitch.loginCookie.on {
+            let ok = await DYNativeCookies.loggedIn()
+            DYLiveModel.log("DDACT login check native -> \(ok)")
+            return ok
+        }
         let r = try? await web.callAsyncJavaScript(Self.loginJS, arguments: [:], contentWorld: .page)
         let s = (r as? String) ?? ""
         #if DEBUG
@@ -1178,7 +1255,15 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         }
       }
       const urls = new Set(streams);
-      return Object.fromEntries(Object.entries(su.flv_pull_url || {}).filter(([_, u]) => urls.has(u)));
+      const out = Object.fromEntries(Object.entries(su.flv_pull_url || {}).filter(([_, u]) => urls.has(u)));
+      // 原画档只出现在 SDK 数据里（flv_pull_url 最高到蓝光）；已有可播的 H.264 FLV 时才补上，免得跳过 H.265 房间的换流
+      const origin = sdk && sdk.data && sdk.data.origin && sdk.data.origin.main;
+      if (origin && origin.flv && !origin.enableEncryption && Object.keys(out).length && !out.ORIGION) {
+        const params = typeof origin.sdk_params === 'string' ? parse(origin.sdk_params) : origin.sdk_params;
+        const codec = String((params && params.VCodec) || '').toLowerCase();
+        if ((codec === 'h264' || codec === 'avc') && Number(params.vbitrate) > 0) out.ORIGION = origin.flv;
+      }
+      return out;
     };
     const req = (method, path, body, headers = {}) => new Promise(ok => {
       const x = new XMLHttpRequest();
@@ -1235,9 +1320,12 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
     // 普通视频的 H.265 档末位是 _1（hvc1，能解）。播放地址只从能解的档里挑。
     const decodable = r => !/_2$/.test(r.gear_name || '');
     const withAudio = r => (!r.format || r.format === 'mp4') && decodable(r);
+    // 弱网档：档名带 adapt_lowest / lower 且不超过 1080p。
+    // 2K / 4K 档也叫 adapt_lowest_1440_1、adapt_lowest_4_1、…_adapt_lower_4_1（H.265，码率不低），不能按名字一起丢掉
+    const weakGear = r => /adapt_lowest|lower/i.test(r.gear_name || '') && resOf(r) <= 1080;
     const bestRate = v => {
       const rs = (v.bit_rate || []).filter(r => r && withAudio(r) && r.play_addr && r.play_addr.url_list && r.play_addr.url_list.length)
-        .filter(r => !/adapt_lowest|lower/i.test(r.gear_name || ''));
+        .filter(r => !weakGear(r));
       rs.sort((a, b) => ((b.bit_rate || 0) * (b.is_h265 ? 1.4 : 1)) - ((a.bit_rate || 0) * (a.is_h265 ? 1.4 : 1)));
       return rs[0] || null;
     };
@@ -1257,7 +1345,7 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
       const best = {};
       for (const r of (v.bit_rate || [])) {
         if (!r || !withAudio(r) || !r.play_addr || !r.play_addr.url_list || !r.play_addr.url_list.length) continue;
-        if (/adapt_lowest|lower/i.test(r.gear_name || '')) continue;
+        if (weakGear(r)) continue;
         const res = resOf(r);
         if (!res) continue;
         const score = (r.bit_rate || 0) * (r.is_h265 ? 1.4 : 1);
@@ -1280,6 +1368,17 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
       if (m) return m;
       if (!(a && a.images && a.images.length)) return null;
       return audioURL(a && a.video && a.video.play_addr);
+    };
+    // 实况照片：images[i].video 是那张照片配的几秒短视频。与 images 逐张对齐（没有视频的给空串），全无则返回 null
+    const liveVideoList = a => {
+      const out = [];
+      for (const i of (a.images || [])) {
+        if (!first(i)) continue;
+        const pa = i.video && (i.video.play_addr || i.video.play_addr_h264);
+        const l = (pa && pa.url_list) || [];
+        out.push(pickRedirect(l) || pickPlay(l) || '');
+      }
+      return out.some(Boolean) ? out : null;
     };
     const mapA = a => {
       const v = a.video || {}, urls = (v.play_addr && v.play_addr.url_list) || [];
@@ -1307,6 +1406,7 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         cover: (a.__ddSelfList ? (first(v.cover) || first(v.origin_cover)) : (first(v.origin_cover) || first(v.cover)))
           || (a.images && a.images[0] && first(a.images[0])) || null,
         images: (a.images || []).map(i => first(i)).filter(Boolean),
+        liveVideos: liveVideoList(a),
         author: { name: (a.author && a.author.nickname) || '', avatar: a.author && first(a.author.avatar_thumb), secUid: a.author && a.author.sec_uid, uid: a.author && a.author.uid ? String(a.author.uid) : null, follow: a.author ? (a.author.follow_status || 0) : 0 },
         awemeType: a.aweme_type || 0,
         publishedAt: typeof a.create_time === 'number' && Number.isFinite(a.create_time) && a.create_time > 0 ? a.create_time : null,
@@ -1447,7 +1547,8 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
       images: ddImages(c), sticker: ddSticker(c),
       parent: ddStableID(c.reply_id),
       uid: ddStableID(c.user && c.user.uid),
-      replyTo: ddStableID(c.reply_to_reply_id)
+      replyTo: ddStableID(c.reply_to_reply_id),
+      replyToName: c.reply_to_username || null
     });
     // insert_ids 定位楼中楼时，那条回复挂在一级评论的 reply_comment 里
     const items = (d.comments || []).map(c => Object.assign(one(c), (ins && c.reply_comment && c.reply_comment.length) ? { pinned: c.reply_comment.map(r => Object.assign(one(r), { replies: 0 })) } : {}));
@@ -1465,7 +1566,7 @@ private struct DouyinBridgeHost: UIViewRepresentable {
         v.alpha = 0.01
         v.clipsToBounds = true
         bridge.web.frame = CGRect(x: 0, y: 0, width: 1200, height: 800)
-        v.addSubview(bridge.web)
+        if !DDPerfExperiment.off("SIGNWEB") { v.addSubview(bridge.web) }
         return v
     }
     func updateUIView(_ uiView: UIView, context: Context) {}
@@ -1477,11 +1578,15 @@ private struct DouyinBridgeHost: UIViewRepresentable {
 /// 封面同时预取。窗口外的立即释放（硬解码会话有限，不能无限开）。
 @MainActor
 final class DYPreloader {
-    /// 提前暖几条 = 设置里的缓存条数（5 条缓存就暖 5 个播放器，上限 10）；
-    /// 只有过热/极热才降档省电
-    static let maxPlayers = 3
+    /// 播放当前条时，后面 5 条已经建好播放器并开始取开头几秒，划过去直接起播。
+    /// 上限 5 是资源账：每多一个 AVPlayerItem 就多一份缓冲和一路解码会话，
+    /// 再往上（设置里缓存条数可到 10）只会吃内存和射频，起播并不会更快。
+    /// 发热按档位降（serious 2、critical 1），蜂窝按流量策略降，不硬顶 5 条。
+    static let maxPlayers = 5
     static var ahead: Int {
-        min(maxPlayers, DYNetPolicy.current.preload)
+        // 对照用：DOUDUO_PRELOAD=<条数> 临时改预热条数；没设时行为不变
+        if let n = ProcessInfo.processInfo.environment["DOUDUO_PRELOAD"].flatMap(Int.init), n >= 0 { return min(maxPlayers, n) }
+        return min(maxPlayers, DYNetPolicy.current.preload)
     }
     /// 最近几条做「预解码首帧 + preroll」（更远的只备播放器）；但**数据一到就登记可播**，
     /// 这样「下一条没加载好就滑不动」不会变成每次都要滑两次
@@ -1494,6 +1599,12 @@ final class DYPreloader {
     /// 当前预热窗口里的条目（页面归还播放器时用来判断还要不要留着）
     private var window: [String: DYAweme] = [:]
     private var last: (items: [DYAweme], index: Int, localOnly: Bool)?
+    /// 分帧预热的批次号。滑走/清理后旧批次必须作废，否则会把已经不在窗口里的条目又建回来。
+    private var prepGeneration = 0
+    /// 连续预热失败（双重重试都挂）时临时缩小窗口：网络已经被几条同时预热拖垮时，
+    /// 再硬顶 5 条只会让正在播的这条也超时。60 秒内 2 次失败 → 2 分钟内只预热 2 条。
+    private var failureTimes: [Date] = []
+    private var penaltyUntil: Date?
     #if DEBUG
     var disabled = ProcessInfo.processInfo.environment["WUWEI_DEBUG_DOUYIN_NOPRELOAD"] == "1"
     #else
@@ -1502,67 +1613,114 @@ final class DYPreloader {
 
     func update(_ items: [DYAweme], current index: Int, localOnly: Bool = false) {
         guard !disabled, items.indices.contains(index) else { return }
+        // 同一条视频上的重复调用什么也不做：分页器每次重算几何都会调到，
+        // 以前每帧都重建窗口数组、Set 和播放器字典。
+        if let last, last.index == index, last.items.count == items.count,
+           last.localOnly == localOnly, last.items[index].id == items[index].id { return }
         let th = ProcessInfo.processInfo.thermalState
-        let ahead = th == .critical ? 1 : (th == .serious ? min(2, Self.ahead) : Self.ahead)
+        var ahead = th == .critical ? 1 : (th == .serious ? min(2, Self.ahead) : Self.ahead)
+        if let until = penaltyUntil, until > Date() { ahead = min(ahead, 2) }
+        // 当前这条也登记进边下边播：没预热到的当前条以前直接在线播，播放器会满速把整条拉完，
+        // 下载不跟播放进度走（日志里一半以上的当前条走的是 https 直连）
+        let cur = items[index]
+        if cur.images.isEmpty, DYVideoCache.localURL(cur.id) == nil, let u = cur.play.flatMap(URL.init(string:)), !u.isFileURL {
+            DYStreamStore.shared.register(cur, remote: u)
+        }
         let lo = index + 1, hi = min(items.count - 1, index + ahead)
         let window = lo <= hi ? Array(items[lo...hi]) : []
         let ids = Set(window.map(\.id))
         self.window = Dictionary(window.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         last = (items, index, localOnly)
+        // 下一条/下下条标成高优先级下载：它们可以抢预热，但不能抢当前条。
+        if index + 1 < items.count {
+            DYStreamStore.shared.setNext(Array(items[(index + 1)...].prefix(2).map(\.id)))
+        } else {
+            DYStreamStore.shared.setNext([])
+        }
         // 离开窗口的：释放没被领走的；已领走的只要离当前 ≥2 条就不再记账（页面已经销毁）
         for (id, p) in players where !ids.contains(id) { release(id, p) }
         let near = Set(items[max(0, index - 1)...min(items.count - 1, index + 1)].map(\.id))
         handedOut = handedOut.filter { near.contains($0) || ids.contains($0) }
-        for a in window where players[a.id] == nil && !handedOut.contains(a.id) {
-            guard a.images.isEmpty, let s = a.play, let url = URL(string: s) else {
-                for c in a.images.prefix(4).compactMap(URL.init(string:)) { Task { _ = await ImageCache.shared.load(c) } }
-                // 图文没有视频要解码，直接算「可播」，否则分页器会一直把它拦下（图文页根本划不过去）
-                DYReadiness.mark(a.id)
-                continue
+        let pending = window.filter { players[$0.id] == nil && !handedOut.contains($0.id) }
+        guard !pending.isEmpty else { return }
+        prepGeneration &+= 1
+        let generation = prepGeneration
+        let nextID = index + 1 < items.count ? items[index + 1].id : nil
+        // 紧挨着的下一条当帧建好（下一帧就可能要播）；后面几条分帧建。
+        // 一次 update 里连建 5 个 AVPlayerItem 会在滑动那一帧集中做 IO 和对象初始化，
+        // 分帧后每帧只干一个，滑走前的批次号作废，不会把旧窗口的条目又建回来。
+        for a in pending where a.id == nextID {
+            prepare(a, items: items, index: index, window: window, localOnly: localOnly)
+        }
+        let deferred = pending.filter { $0.id != nextID }
+        guard !deferred.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            for a in deferred {
+                try? await Task.sleep(for: .milliseconds(16))
+                guard let self, self.prepGeneration == generation,
+                      self.window[a.id] != nil, self.players[a.id] == nil,
+                      !self.handedOut.contains(a.id) else { continue }
+                self.prepare(a, items: items, index: index, window: window, localOnly: localOnly)
             }
-            let local = DYVideoCache.localURL(a.id)
-            if localOnly, local == nil {
-                DYReadiness.mark(a.id)
-                continue
-            }
-            // 边下边播：预热的条经 ddstream 只取开头几秒（DYStreamPlan.horizon），划到才继续往后下
-            let asset = local.map { AVURLAsset(url: $0) } ?? DYStream.asset(for: a, remote: url)
-            let item = AVPlayerItem(asset: asset)
-            // 紧挨着的下一条要「已经加载好」：不限制前向缓冲（0 = 交给系统，能把拿到的都先拿到）；
-            // 再后面的留 15 秒够起播，省流量（边下边播时实际下多少由 ddstream 的允许范围决定）
-            item.preferredForwardBufferDuration = index + 1 < items.count && a.id == items[index + 1].id ? 0 : 15
-            let p = AVPlayer(playerItem: item)
-            p.isMuted = true
-            p.automaticallyWaitsToMinimizeStalling = true
-            players[a.id] = p
-            DDAudioPreloadPool.shared.prewarm(id: a.id, asset: asset, item: item)
-            // 数据一到位就登记「可播」——分页器据此放行（这里是预热池，跟页面挂没挂载无关，
-            // 所以窗口内的条目在滑到之前就已经是 ready 了）
-            let nearIndex = window.firstIndex(where: { $0.id == a.id }) ?? 0
-            obs[a.id] = item.observe(\.status, options: [.new]) { [weak self, weak p] it, _ in
-                if it.status == .failed {
-                    // 预热失败
-                    let e = it.error as NSError?
-                    let src = (it.asset as? AVURLAsset)?.url
-                    DYLiveModel.log("DDPRELOADFAIL \(a.id.suffix(6)) local=\(src?.isFileURL ?? false) err=\(e?.domain ?? "-")/\(e?.code ?? 0) under=\((e?.userInfo[NSUnderlyingErrorKey] as? NSError).map { "\($0.domain)/\($0.code)" } ?? "-")")
-                    if localOnly {
-                        DYReadiness.mark(a.id)
-                    } else {
-                        DispatchQueue.main.async { [weak self, weak p] in
-                            guard let self, let p, self.players[a.id] === p else { return }
-                            self.retry(a, remote: url, wasLocal: src?.isFileURL ?? false)
-                        }
+        }
+    }
+
+    /// 建一个预热播放器。只由 update()（含它的分帧批次）调用。
+    private func prepare(_ a: DYAweme, items: [DYAweme], index: Int,
+                         window: [DYAweme], localOnly: Bool) {
+        guard a.images.isEmpty, let s = a.play, let url = URL(string: s) else {
+            for c in a.images.prefix(4).compactMap(URL.init(string:)) { Task { _ = await ImageCache.shared.load(c) } }
+            // 图文没有视频要解码，直接算「可播」，否则分页器会一直把它拦下（图文页根本划不过去）
+            DYReadiness.mark(a.id)
+            return
+        }
+        let local = DYVideoCache.localURL(a.id)
+        if localOnly, local == nil {
+            DYReadiness.mark(a.id)
+            return
+        }
+        // 边下边播：预热的条经 ddstream 只取开头几秒（DYStreamPlan.horizon），划到才继续往后下
+        let asset = local.map { AVURLAsset(url: $0) } ?? DYStream.asset(for: a, remote: url)
+        let item = AVPlayerItem(asset: asset)
+        // 紧挨着的下一条留 12 秒：够起播，又不会让播放器一路要到前瞻之外
+        // （0 = 交给系统时，它会拼命往后要，被 ddstream 拦下就 park，划过去反而更慢）。
+        // 再后面的留 8 秒，省流量（实际下多少仍由 ddstream 的允许范围决定）。
+        item.preferredForwardBufferDuration = index + 1 < items.count && a.id == items[index + 1].id ? 12 : 8
+        let p = AVPlayer(playerItem: item)
+        p.isMuted = true
+        p.automaticallyWaitsToMinimizeStalling = true
+        players[a.id] = p
+        DDAudioPreloadPool.shared.prewarm(id: a.id, asset: asset, item: item)
+        // 数据一到位就登记「可播」——分页器据此放行（这里是预热池，跟页面挂没挂载无关，
+        // 所以窗口内的条目在滑到之前就已经是 ready 了）
+        let nearIndex = window.firstIndex(where: { $0.id == a.id }) ?? 0
+        obs[a.id] = item.observe(\.status, options: [.new]) { [weak self, weak p] it, _ in
+            if it.status == .failed {
+                // 预热失败
+                let e = it.error as NSError?
+                let src = (it.asset as? AVURLAsset)?.url
+                DYLiveModel.log("DDPRELOADFAIL \(a.id.suffix(6)) local=\(src?.isFileURL ?? false) err=\(e?.domain ?? "-")/\(e?.code ?? 0) under=\((e?.userInfo[NSUnderlyingErrorKey] as? NSError).map { "\($0.domain)/\($0.code)" } ?? "-")")
+                if localOnly {
+                    DYReadiness.mark(a.id)
+                } else {
+                    DispatchQueue.main.async { [weak self, weak p] in
+                        guard let self, let p, self.players[a.id] === p else { return }
+                        self.retry(a, remote: url, wasLocal: src?.isFileURL ?? false)
                     }
-                    return
                 }
-                guard it.status == .readyToPlay else { return }
-                DYReadiness.mark(a.id)
-                // 最近的几条再补一次 preroll，把首帧解码出来，滑过去就是真画面
-                if nearIndex < Self.prerollAhead {
-                    DispatchQueue.main.async { p?.preroll(atRate: 1) { _ in } }
-                }
+                return
             }
-            if let c = a.cover.flatMap(URL.init(string:)) { Task { _ = await ImageCache.shared.load(c) } }
+            guard it.status == .readyToPlay else { return }
+            DYReadiness.mark(a.id)
+            // 最近的几条再补一次 preroll，把首帧解码出来，滑过去就是真画面
+            if nearIndex < Self.prerollAhead {
+                DispatchQueue.main.async { p?.preroll(atRate: 1) { _ in } }
+            }
+        }
+        if let c = a.cover.flatMap(URL.init(string:)) {
+            // 封面类黑边填充：预热时顺手把封面色 / 模糊图算好缓存，页面出现时同步取到
+            let art = DYLetterboxFill.on
+            Task { if art { _ = await DYCoverArt.load(c) } else { _ = await ImageCache.shared.load(c) } }
         }
     }
 
@@ -1624,6 +1782,7 @@ final class DYPreloader {
     }
 
     func clear() {
+        prepGeneration &+= 1   // 作废还没跑完的分帧预热
         for (id, p) in players { release(id, p) }
         DDAudioPreloadPool.shared.clear()
         handedOut.removeAll()
@@ -1644,11 +1803,12 @@ final class DYPreloader {
         p.isMuted = true
         p.automaticallyWaitsToMinimizeStalling = true
         players[a.id] = p
-        obs[a.id] = item.observe(\.status, options: [.new]) { [weak p] it, _ in
+        obs[a.id] = item.observe(\.status, options: [.new]) { [weak self, weak p] it, _ in
             if it.status == .failed {
                 DYLiveModel.log("DDPRELOADFAIL2 \(a.id.suffix(6)) err=\((it.error as NSError?).map { "\($0.domain)/\($0.code)" } ?? "-")")
                 // 两次都不行就别拦着用户了，放行给页面自己处理
                 DYReadiness.mark(a.id)
+                DispatchQueue.main.async { self?.noteFailure() }
                 return
             }
             guard it.status == .readyToPlay else { return }
@@ -1656,6 +1816,16 @@ final class DYPreloader {
             DispatchQueue.main.async { p?.preroll(atRate: 1) { _ in } }
         }
         DYLiveModel.log("DDPRELOADRETRY \(a.id.suffix(6)) wasLocal=\(wasLocal) → 在线")
+    }
+
+    /// 预热连续失败：把窗口缩到 2 条，避免几条一起超时把正在播的这条也拖下水。
+    private func noteFailure() {
+        let now = Date()
+        failureTimes = failureTimes.filter { now.timeIntervalSince($0) < 60 } + [now]
+        guard failureTimes.count >= 2 else { return }
+        failureTimes.removeAll()
+        penaltyUntil = now.addingTimeInterval(120)
+        DYLiveModel.log("DDPRELOADPENALTY 2 次预热失败，120 秒内只预热 2 条")
     }
 
     private func release(_ id: String, _ p: AVPlayer) {
@@ -1686,6 +1856,8 @@ final class DYFeedModel: ObservableObject {
     var recoveringOnlineEpoch: Int?
     var offlineEpoch = 0
     var pathIsOffline = false
+    /// 空推荐重试进行中，避免前台恢复和路径回调叠在一起再锁回离线
+    var recoveringEmpty = false
     @Published var liked: Set<String> = []
     @Published var collected: Set<String> = []
     @Published var toast: String?
@@ -1881,6 +2053,8 @@ private struct DYFeedHostFrameKey: PreferenceKey {
 }
 
 extension EnvironmentValues {
+    /// 评论区点头像/昵称：打开该用户的原生作者主页（由所在的 feed 页注入）
+    @Entry var dyOpenCommentAuthor: ((DYAweme.Author) -> Void)? = nil
     @Entry var duoSystemBars = false
     @Entry var dyClassicBottomBar: CGFloat = 0
     @Entry var dyOfflineVideoPlayback: DYOfflinePlaybackContext? = nil
@@ -1969,6 +2143,9 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     private var overlayOpen: Bool { hashtagFilterPresented || (showSearch && (!searchIsSplit || searchSession?.presentsVideo == true)) || showMine || messagesCovering || authorTarget != nil }
     @AppStorage(DDChromeMode.key) private var chromeModeRaw = DDChromeMode.classic.rawValue
     private var chromeMode: DDChromeMode { DDChromeMode(rawValue: chromeModeRaw) ?? .classic }
+    /// 关注流列表与当前条留在屏幕上：切回关注页直接复用，不再每次重建、重新拉第一页。
+    @StateObject private var followList = DYPagedModelHolder()
+    @State private var followCurrentID: String?
     /// 半折叠/合屏：顶栏要整体左移躲开前摄挖孔，间距也收紧（默认模式用）
     @State private var topNudge: CGFloat = 0
     /// 默认模式顶栏的垂直位置：
@@ -1997,12 +2174,43 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     @State var noticeUnread = 0
     @State private var wideToken = UUID()
 
+    @AppStorage(DYCameraCutout.key) private var islandRing = true
+    @AppStorage(DYDuoStatusPrefs.outerShowKey) private var outerStatusShown = false
+    @AppStorage(DYDuoStatusPrefs.alignOuterKey) private var alignOuter = false
+    @AppStorage(DYDuoStatusPrefs.alignInnerKey) private var alignInner = true
+    /// 概念模式 Duo 外屏：消息 / 我的（独立全屏页，根视图管不到）也藏时间 / 信号，交给顶层遮罩窗口
+    private var coverStatusHidden: Bool {
+        chromeMode == .conceptRail && DYDuoMetrics.isDuoHardware && hingeClosed && !outerStatusShown && (showMessages || showMine)
+    }
+    /// 时间 / 信号：沉浸模式藏；概念模式只在 Duo 外屏播放时藏（外屏小，前摄两侧挤），直板机、Duo 内屏照常显示
+    /// 直板机沉浸也照常显示时间 / 电池（灵动岛进度圈在中间，两侧时间电池不挡）；Duo 沉浸照旧藏
+    private var statusBarHidden: Bool {
+        guard immersiveOn, DYDuoMetrics.isDuoHardware else { return false }
+        // 设置「外屏显示时间 / 电池」打开时，外屏一律不藏
+        if hingeClosed && outerStatusShown { return false }
+        return DYImmersiveState.shared.on || hingeClosed
+    }
+    /// 推荐里刷到的是直播卡：直播没有进度，灵动岛进度圈收起
+    private var currentIsLiveCard: Bool {
+        guard let id = currentID else { return false }
+        return feed.items.first(where: { $0.id == id })?.live != nil
+    }
+    /// 灵动岛进度圈：沉浸模式播放时画；概念模式横屏收起了导航胶囊（进度原本画在它外圈），也改画到灵动岛 / 前摄
+    private var showsIslandRing: Bool {
+        guard islandRing, immersiveOn, !overlayOpen, !showSettings, web == nil, !currentIsLiveCard else { return false }
+        return DYImmersiveState.shared.on || (chromeMode == .conceptRail && hidesConceptNavForLandscape)
+    }
     /// 沉浸只在播放时生效：暂停后顶栏 / 状态栏 / 模块入口都回来（直播卡没有暂停态，一直沉浸）
     private var immersiveOn: Bool {
-        DYImmersiveState.shared.on && tab != .live && !DYPlaybackVisibility.shared.paused
+        guard tab != .live, !DYPlaybackVisibility.shared.paused else { return false }
+        // 概念简洁：视频播放时同样藏时间 / 信号（灵动岛两侧），盖着别的页面时不藏
+        let conceptPlaying = chromeMode == .conceptRail && !overlayOpen && !showSettings && web == nil
+        return DYImmersiveState.shared.on || conceptPlaying
     }
 
     private var chrome: some View {
+        // 关注页和推荐页用同一套简洁模式控件：右下角那颗「…」模块入口必须一直在，
+        // 否则进关注页就没有回推荐 / 切模块的入口了。
         let railMode = chromeMode.usesRail
         return ZStack(alignment: .top) {
             layoutRoot
@@ -2026,13 +2234,19 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         .overlayPreferenceValue(DYFeedRailPreference.self) { entries in
             if railMode, !commentsOpen {
                 let entry = entries.first { $0.tab == tab && (tab != .recommend || $0.id == currentID) }
-                rootActionRail(entry, selector: false)
+                if chromeMode == .conceptRail {
+                    conceptTopRail(entry)
+                } else {
+                    rootActionRail(entry, selector: false)
+                }
             }
         }
         .overlay {
             if railMode, !(tab == .live && (live.clean || live.entered)), !commentsOpen {
                 if tab == .live, layoutAModuleAnchor.active, feedHost.width > 1 {
                     layoutAModuleButton.modifier(DYRailInputLock())
+                } else if chromeMode == .conceptRail {
+                    conceptNavDock
                 } else if tab == .live, !live.entered {
                     rootActionRail(DYFeedRailEntry(id: "live-channel", tab: .live, actions: AnyView(liveChannelActions)), selector: true)
                 } else {
@@ -2101,24 +2315,6 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             #endif
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: DYLaunchMute.sessionOptions)
             try? AVAudioSession.sharedInstance().setActive(true)
-            #if DEBUG
-            if ProcessInfo.processInfo.environment["DOUDUO_SELFTEST"] == "1" { Task { await DDSelfTest.run(bridge) } }
-            if ProcessInfo.processInfo.environment["DOUDUO_APITEST"] == "1" { Task { await DDApiProbe.run(bridge) } }
-            if ProcessInfo.processInfo.environment["DOUDUO_SEARCHCAT"] == "1" { Task { await DDSearchCatProbe.run(bridge) } }
-            if ProcessInfo.processInfo.environment["DOUDUO_IMREAD"] == "1" { Task { await DDIMReadProbe.run() } }
-            if ProcessInfo.processInfo.environment["DOUDUO_CLIENTAB"] == "1" { Task { await DDClientABProbe.run() } }
-            if let t = ProcessInfo.processInfo.environment["DOUDUO_IMSEND"], !t.isEmpty { Task { await DDIMSendProbe.run(t) } }
-            if let js = ProcessInfo.processInfo.environment["DOUDUO_CHATJS"], !js.isEmpty { Task { await DDChatJSProbe.run(js) } }
-            if ProcessInfo.processInfo.environment["DOUDUO_COMMENT_STRESS"] != nil { Task { await DDCommentStress.run(bridge) } }
-            if ProcessInfo.processInfo.environment["DOUDUO_LIVEPROBE"] == "1" { Task { await DDFeatureProbe.run(bridge, live: live) } }
-            #if DEBUG
-            if ProcessInfo.processInfo.environment["DOUDUO_APISCAN"] == "1" { Task { await DYApiScanner.run(bridge) } }
-            if ProcessInfo.processInfo.environment["DOUDUO_CPROBE"] == "1" { Task { await DYCommentApiProbe.run(bridge) } }
-            if ProcessInfo.processInfo.environment["DOUDUO_WEBAPI"] == "1" { Task { await DYWebApiProbe.run(bridge) } }
-            if ProcessInfo.processInfo.environment["DOUDUO_IMGUP"] == "1" { Task { await DYWebApiProbe.uploadSmoke(bridge) } }
-            if ProcessInfo.processInfo.environment["DOUDUO_LOGINPROBE"] == "1" { Task { await DYLoginProbe.run(bridge) } }
-            #endif
-            if ProcessInfo.processInfo.environment["DOUDUO_EXPORTTEST"] == "1" { Task { await DDFeatureProbe.exportHeadProbe(bridge) } }
             // 真机流量回归：DOUDUO_AUTOSWIPE=<条数>,<每条秒数> 自动翻页，测边下边播的起播 / 卡顿 / 实际下载量
             if let spec = ProcessInfo.processInfo.environment["DOUDUO_AUTOSWIPE"] {
                 let parts = spec.split(separator: ",").compactMap { Double($0) }
@@ -2137,6 +2333,24 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                     DYLiveModel.log("DDAUTOSWIPE done n=\(count)")
                 }
             }
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["DOUDUO_SELFTEST"] == "1" { Task { await DDSelfTest.run(bridge) } }
+            if ProcessInfo.processInfo.environment["DOUDUO_APITEST"] == "1" { Task { await DDApiProbe.run(bridge) } }
+            if ProcessInfo.processInfo.environment["DOUDUO_SEARCHCAT"] == "1" { Task { await DDSearchCatProbe.run(bridge) } }
+            if ProcessInfo.processInfo.environment["DOUDUO_IMREAD"] == "1" { Task { await DDIMReadProbe.run() } }
+            if ProcessInfo.processInfo.environment["DOUDUO_CLIENTAB"] == "1" { Task { await DDClientABProbe.run() } }
+            if let t = ProcessInfo.processInfo.environment["DOUDUO_IMSEND"], !t.isEmpty { Task { await DDIMSendProbe.run(t) } }
+            if let js = ProcessInfo.processInfo.environment["DOUDUO_CHATJS"], !js.isEmpty { Task { await DDChatJSProbe.run(js) } }
+            if ProcessInfo.processInfo.environment["DOUDUO_COMMENT_STRESS"] != nil { Task { await DDCommentStress.run(bridge) } }
+            if ProcessInfo.processInfo.environment["DOUDUO_LIVEPROBE"] == "1" { Task { await DDFeatureProbe.run(bridge, live: live) } }
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["DOUDUO_APISCAN"] == "1" { Task { await DYApiScanner.run(bridge) } }
+            if ProcessInfo.processInfo.environment["DOUDUO_CPROBE"] == "1" { Task { await DYCommentApiProbe.run(bridge) } }
+            if ProcessInfo.processInfo.environment["DOUDUO_WEBAPI"] == "1" { Task { await DYWebApiProbe.run(bridge) } }
+            if ProcessInfo.processInfo.environment["DOUDUO_IMGUP"] == "1" { Task { await DYWebApiProbe.uploadSmoke(bridge) } }
+            if ProcessInfo.processInfo.environment["DOUDUO_LOGINPROBE"] == "1" { Task { await DYLoginProbe.run(bridge) } }
+            #endif
+            if ProcessInfo.processInfo.environment["DOUDUO_EXPORTTEST"] == "1" { Task { await DDFeatureProbe.exportHeadProbe(bridge) } }
             // 真机验收用：DOUDUO_STARTLIVE=1 + DOUDUO_AUTOLIVEROOM=1 直接进房，省去手点。
             if ProcessInfo.processInfo.environment["DOUDUO_AUTOLIVEROOM"] == "1" {
                 Task { @MainActor in
@@ -2171,9 +2385,14 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                 }
                 // 恢复的会话里「当前条之后」是上次的排法：按现在的方向 / 比例重排（当前这条不动）
                 if currentIndex != nil { feed.remix(after: currentIndex, keepAll: true) }
-                await feed.loadMore(bridge)
+                // 冷启动先把缓存里的当前条挂上播放器，联网拉推荐放后台。
+                // 原来 await loadMore 会堵住 focusCurrent：接口没回来连缓存视频都不起播。
                 if currentID == nil { currentID = feed.items.first?.id }
                 focusCurrent()
+                Task { @MainActor in
+                    await feed.loadMore(bridge)
+                    if currentID == nil { currentID = feed.items.first?.id }
+                }
             }
             #if DEBUG
             // 用真实作品详情复验元数据显示，不造预览数据、不做账号互动。
@@ -2278,6 +2497,9 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         .onReceive(DYOfflineDownloads.shared.$isOffline.removeDuplicates()) { offline in
             Task { await updateOfflineFeed(offline) }
         }
+        .onReceive(DYOfflineDownloads.shared.$reachabilityTick) { _ in
+            Task { await recoverStuckEmptyFeed() }
+        }
         .onReceive(DYOfflineDownloads.shared.$storageRevision) { _ in
             Task { await refreshOfflineQueueIfNeeded() }
         }
@@ -2300,6 +2522,8 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
 
     var body: some View {
         loadedFeed
+        .dyTwoFingerSwipe(enabled: twoFingerEnabled) { handleTwoFinger($0) }
+        .dyGestureGuide(eligible: twoFingerEnabled && authorTarget == nil, channels: DYTab.allCases.map(\.title))
         .modifier(DYSearchPresentation(bridge: bridge, session: $searchSession, isSplit: $searchIsSplit,
                                       onOpen: { showComments = false }))
         .environment(\.dyOpenLiveRoom, { room in
@@ -2307,6 +2531,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             enterFeedLive(room)
         })
         .onChange(of: showComments) { _, shown in if shown { searchSession = nil } }
+        .environment(\.dyOpenCommentAuthor, { a in showComments = false; authorTarget = a })
         .environment(\.dyOpenSettings, { showSettings = true })
         .sheet(isPresented: $showSettings, onDismiss: {
             DDPlayback.shared.endSettingsCover(settingsCoverID)
@@ -2318,6 +2543,8 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                 .onAppear { DDPlayback.shared.beginSettingsCover(settingsCoverID) }
         }
         .fullScreenCover(item: $web, onDismiss: {
+            // 人还在直播间里（点礼物去官网）时只关网页：重置直播会把人甩出直播间
+            if tab == .live, live.entered { return }
             // 网页里可能登录 / 过了验证：重开签名页，先重新读登录态，再刷推荐
             reloadAfterLogin()
         }) { t in
@@ -2332,6 +2559,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                                  onAuthor: { a in showMessages = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { authorTarget = a.author } },
                                  embedded: true)),
                              startsOnMine: messagesStartOnMine,
+                             conceptNav: chromeMode == .conceptRail ? { mine, unread, setMine in AnyView(messagesNavDock(mine: mine, unread: unread, setMine: setMine)) } : nil,
                              onWeb: { u in
                 showMessages = false
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { web = DYWebTarget(url: u) }
@@ -2339,7 +2567,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             // 信息页盖着时外层视频必须停，切后台再回来也不许自己恢复
             .onAppear { DDPlayback.shared.pauseAll(reason: .cover) }
         }
-        .task { await refreshNoticeUnread() }
+        .task { await pollNoticeUnread() }
         .task {
             #if DEBUG
             // 模拟器无触摸输入：DOUDUO_MSGTEST=1 → 起播后自动打开消息页
@@ -2449,6 +2677,41 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
 
     /// 点页签只切页，不再顺手刷新（点顶部会误触成「刷新视频」）。
     /// 要换一批推荐走「更多 → 刷新推荐」。
+    // MARK: 双指滑动（上：作者主页；下：收起主页 / 沉浸；左右：切分类）
+
+    /// 搜索 / 设置 / 消息 / 我的 / 登录 / 网页 / 进了直播间 盖在首页上时不接双指
+    private var twoFingerEnabled: Bool {
+        !showSearch && !showSettings && !showMine && !showMessages && !showAppLogin && web == nil
+            && !hashtagFilterPresented && !(tab == .live && live.entered)
+    }
+
+    private func handleTwoFinger(_ dir: DYTwoFingerSwipe.Direction) {
+        let act = DYTwoFingerSwipe.action(dir, authorOpen: authorTarget != nil, current: tab, order: DYTab.allCases,
+                                       choice: DYTwoFingerSwipe.choice(for: dir))
+        DYLiveModel.log("DDTWO dir=\(dir) tab=\(tab) act=\(act) screen=upstream")
+        switch act {
+        case .openAuthor:
+            guard tab != .live, let a = (tab == .recommend ? current?.author : DYTwoFingerCurrentVideo.author) else { return }
+            showComments = false
+            authorTarget = a
+        case .closeAuthor:
+            authorTarget = nil
+        case .toggleImmersive:
+            guard tab != .live else { return }
+            withAnimation(.easeOut(duration: 0.2)) { DYImmersiveState.shared.on.toggle() }
+        case .toggleComments:
+            guard tab != .live else { return }
+            if !showComments, tab == .follow { followCommentItem = DYTwoFingerCurrentVideo.video }
+            guard commentItem != nil else { return }
+            authorTarget = nil
+            withAnimation(.snappy) { showComments.toggle() }
+        case .switchTab(let t):
+            showComments = false
+            tapChannel(t, switchTab: selectTab)
+        case .none: break
+        }
+    }
+
     private func selectTab(_ target: DYTab) {
         DYLiveModel.log("DDTAB select target=\(target) from=\(tab) screen=upstream")
         guard tab != target else { return }
@@ -2475,11 +2738,14 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                            })
             } else if tab == .follow {
                 DYFollowFeed(bridge: bridge, insets: insets, active: tab == .follow && web == nil && !overlayOpen,
+                             sharedPreloader: preloader,
                              onAuthor: { a in authorTarget = a.author },
                              onLogin: { showAppLogin = true },
                              onToast: { showToast($0) }, onComments: { item in
                                  followCommentItem = item; showComments = true
-                             })
+                             },
+                             retainedList: followList,
+                             preservedSelection: $followCurrentID)
             } else {
                 recommendArea
             }
@@ -2515,8 +2781,14 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             }
         }
         .onChange(of: tab) { _, t in
-            if t == .recommend { focusCurrent() } else { preloader.clear() }
-            if t != .live { live.stop() }
+            // 关注流复用同一个预热池，切过去不清；只有进直播才收掉短视频播放器。
+            if t == .follow { DYImmersiveState.shared.on = false }
+            if t == .recommend { focusCurrent() } else if t == .live { preloader.clear() }
+            if t != .live {
+                live.stop()
+                // 从横屏直播间直接切走也要回竖屏，别把直播间的方向锁带到推荐页。
+                if DYLiveOrientation.shared.landscape { DYLiveOrientation.shared.exit() }
+            }
         }
         .onChange(of: live.entered) { _, entered in
             guard !entered, liveFromFeed else { return }
@@ -2525,9 +2797,16 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             if tab == .live { selectTab(.recommend) }
         }
         .onChange(of: tab) { _, t in if t != .live { liveFromFeed = false } }
+        // 沉浸模式：进度画成彩虹圈套在灵动岛 / 外屏前摄外面（设置里可关）
+        .overlay {
+            if showsIslandRing {
+                DYIslandProgressRing()
+            }
+        }
         // 沉浸模式同时藏时间 / 信号（根视图按 DDStatusBarPolicy 藏）
-        .onChange(of: immersiveOn, initial: true) { _, on in DDStatusBarPolicy.shared.immersive = on }
-        .onDisappear { DDStatusBarPolicy.shared.immersive = false }
+        .onChange(of: statusBarHidden, initial: true) { _, on in DDStatusBarPolicy.shared.immersive = on }
+        .onChange(of: coverStatusHidden, initial: true) { _, on in DDStatusBarPolicy.shared.concept = on }
+        .onDisappear { DDStatusBarPolicy.shared.immersive = false; DDStatusBarPolicy.shared.concept = false }
         .fullScreenCover(isPresented: $showMine, onDismiss: { DDPlayback.shared.releaseCover() }) {
             DYMineScreen(bridge: bridge,
                          onLogin: { reloadAfterLogin() },
@@ -2700,6 +2979,151 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         .modifier(DYRailInputLock())
     }
 
+    /// 概念简洁：右缘上面那根按钮胶囊（当前视频的点赞等；直播频道放直播那一列），坐在导航胶囊正上方
+    /// 和概念模式同一套尺寸：列中心对齐屏幕中心；外屏横放等矮屏按可用高度自动收行距、缩图标，绝不压住导航胶囊。
+    private func conceptTopRail(_ entry: DYFeedRailEntry?) -> some View {
+        let liveColumn = tab == .live && !live.entered && !live.clean
+        let actions: AnyView? = entry.map(\.actions) ?? (liveColumn ? AnyView(liveChannelActions) : nil)
+        return GeometryReader { screen in
+            let h = screen.size.height
+            // 直板机横屏收起了导航胶囊：不用再给它让位，按整屏高度取尺寸、上下居中
+            let navHidden = hidesConceptNavForLandscape
+            let layout = navHidden ? DYConceptRailLayout.fitting(h - 24, avatar: false)
+                                   : DYConceptRailLayout.forScreen(height: h, avatar: false)
+            DDBoostFade {
+                if let actions { actions.id(entry.map { "\($0.tab)-\($0.id)" } ?? "live-channel") }
+            }
+            .environment(\.dyConceptRailLayout, layout)
+            // 列宽 54、胶囊宽 44 居中：右边距扣掉多出的一半，按钮和下面那根对齐
+            .padding(.trailing, DYConceptMetrics.edge - (DYRailCapsule.columnWidth - DYConceptMetrics.width) / 2)
+            .padding(.bottom, navHidden ? max(12, (h - layout.height) / 2)
+                                        : DYConceptMetrics.centeredRailBottom(screenHeight: h, railHeight: layout.height))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            .animation(.easeOut(duration: 0.2), value: layout)
+        }
+        // 挪动量要在忽略安全区之前加：加在外面会叠上系统那一列的宽度，挪过头
+        .modifier(DYStatusColumnAlign(enabled: alignsConceptToStatusColumn, tag: "rail"))
+        .ignoresSafeArea(.container, edges: [.top, .bottom, .trailing])
+        .ignoresSafeArea(.keyboard)
+        .modifier(DYRailInputLock())
+    }
+
+    /// 横屏看视频：黑色导航胶囊挡画面，收起。直板机看尺寸类；Duo 只在合上用外屏横放时收（展开的大屏不收）
+    private var hidesConceptNavForLandscape: Bool {
+        guard tab != .live else { return false }
+        if DYDuoMetrics.isDuoHardware {
+            return hingeClosed && (vSize == .compact || feedHost.width > feedHost.height)
+        }
+        return vSize == .compact
+    }
+
+    /// 概念简洁：右下角黑色导航胶囊（推荐 / 直播 / 信息 / 我的 / 更多），视频进度画在它外圈
+    @ViewBuilder
+    private var conceptNavDock: some View {
+        if hidesConceptNavForLandscape {
+            // 横屏收起了导航胶囊；锁着横屏时常驻一颗解锁按钮（播放中也在），不然转不回竖屏、也点不到「更多」
+            if conceptOrientation == DYOrientationLock.landscape.rawValue {
+                Button { DYOrientationLock.set(.auto) } label: {
+                    Image(systemName: "lock.rotation")
+                        .font(.system(size: 17, weight: .semibold, design: .rounded))
+                        .foregroundStyle(theme.media.onMedia.color(for: scheme))
+                        .frame(width: DYRailCapsule.width, height: DYRailCapsule.width)
+                        .contentShape(Circle())
+                        .ddMediaGlassCircle()
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("解除横屏锁定")
+                .accessibilityIdentifier("douyin.orientation.unlock")
+                .padding(.trailing, 12).padding(.bottom, 12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                .ignoresSafeArea(.container, edges: [.bottom, .trailing])
+            }
+        } else if #available(iOS 27.1, *) {
+            DYConceptNavCapsule(channel: tab, mineSelected: false, messagesSelected: false,
+                                unread: noticeUnread, immersive: DYImmersiveState.shared.on && tab != .live,
+                                onChannel: { tapChannel($0, switchTab: selectTab) },
+                                onMessages: { messagesStartOnMine = false; showMessages = true },
+                                onMine: { messagesStartOnMine = true; showMessages = true },
+                                onImmersive: { withAnimation(.easeOut(duration: 0.2)) { DYImmersiveState.shared.on = false } },
+                                moreItems: conceptRailMoreItems, progressRing: tab != .live)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                .modifier(DYStatusColumnAlign(enabled: alignsConceptToStatusColumn, tag: "nav"))
+                .ignoresSafeArea(.container, edges: [.bottom, .trailing])
+                .ignoresSafeArea(.keyboard)
+                .modifier(DYRailInputLock())
+        }
+    }
+
+    /// Duo 展开横放：系统把时间/电池放进右侧竖列，位置由系统定、App 挪不动。右缘两根胶囊对齐到这一列
+    /// 外屏、内屏分别由设置开关决定（默认只对齐内屏）
+    private var alignsConceptToStatusColumn: Bool {
+        DYDuoMetrics.isDuoHardware && (hingeClosed ? alignOuter : alignInner)
+    }
+
+    /// 概念简洁：信息 / 我的页右下角也是这根导航胶囊。点推荐 / 直播关掉信息页回首页对应频道；信息 / 我的原地切换
+    @ViewBuilder
+    private func messagesNavDock(mine: Bool, unread: Int, setMine: @escaping (Bool) -> Void) -> some View {
+        if #available(iOS 27.1, *) {
+            DYConceptNavCapsule(channel: nil, mineSelected: mine, messagesSelected: !mine,
+                                unread: unread, immersive: false,
+                                onChannel: { c in
+                                    // 回到原来就在的频道只关页，不顺手触发「再点推荐 = 刷新」
+                                    showMessages = false
+                                    if c != tab { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { tapChannel(c, switchTab: selectTab) } }
+                                },
+                                onMessages: { setMine(false) },
+                                onMine: { setMine(true) },
+                                onImmersive: {},
+                                moreItems: conceptRailMoreItems.filter { $0.id != "douyin.concept.immersive" && $0.id != "douyin.dislike" })
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+        }
+    }
+
+    @AppStorage("douyin_muted_v1") private var conceptMuted = false
+    @AppStorage("douyin_bg_play_v1") private var conceptBgPlay = false
+    @AppStorage("douyin_autoplay_v1") private var conceptAutoNext = false
+    @AppStorage(DYOrientationLock.key) private var conceptOrientation = DYOrientationLock.auto.rawValue
+    @AppStorage(DYVideoFit.preferenceKey) private var conceptFill = DYVideoFit.defaultFillWidth
+
+    /// 概念简洁「更多」对话框：关注 / 搜索 / 沉浸，再接铺满、静音、听书、连播和设置
+    private var conceptRailMoreItems: [DYConceptMoreItem] {
+        [
+            DYConceptMoreItem(id: "douyin.concept.follow", title: "关注", icon: tab == .follow ? "person.2.fill" : "person.2") {
+                tapChannel(.follow, switchTab: selectTab)
+            },
+            DYConceptMoreItem(id: "douyin.concept.search", title: "搜索", icon: "magnifyingglass") { openSearch() },
+            DYConceptMoreItem(id: "douyin.concept.immersive", title: "沉浸", icon: "arrow.up.left.and.arrow.down.right") {
+                withAnimation(.easeOut(duration: 0.2)) { DYImmersiveState.shared.on = true }
+            },
+            DYConceptMoreItem(id: DYVideoFit.moreIdentifier, title: "铺满", icon: "rectangle.expand.vertical",
+                              isOn: conceptFill, closes: false) { conceptFill.toggle() },
+            DYConceptMoreItem(id: "douyin.quick.muted", title: "静音", icon: conceptMuted ? "speaker.slash.fill" : "speaker.wave.2",
+                              isOn: conceptMuted, closes: false) { conceptMuted.toggle() },
+            DYConceptMoreItem(id: "douyin.quick.bgplay", title: "听书", icon: "headphones",
+                              isOn: conceptBgPlay, closes: false) { conceptBgPlay.toggle() },
+            DYConceptMoreItem(id: "douyin.quick.autonext", title: "连播", icon: "play.square.stack",
+                              isOn: conceptAutoNext, closes: false) { conceptAutoNext.toggle() },
+            {
+                let o = DYOrientationLock(rawValue: conceptOrientation) ?? .auto
+                return DYConceptMoreItem(id: DYOrientationLock.moreIdentifier, title: o.shortTitle, icon: o.icon,
+                                         isOn: o != .auto, closes: false) { DYOrientationLock.set(o.next) }
+            }(),
+            DYConceptMoreItem(id: "douyin.concept.speed", title: playbackRate == 1 ? "倍速" : String(format: "%g×", playbackRate),
+                              icon: "speedometer", isOn: playbackRate != 1, closes: false) { cycleConceptRate() },
+            DYConceptMoreItem(id: "douyin.dislike", title: "不感兴趣", icon: "hand.thumbsdown") {
+                if let id = currentID, tab == .recommend { dislike(id) } else { showToast("只有推荐页能标不感兴趣") }
+            },
+            DYConceptMoreItem(id: "douyin.settings", title: "设置", icon: "gearshape") { showSettings = true },
+        ]
+    }
+    /// 概念简洁「更多」里的倍速：点一下换一档（1 → 1.25 → 1.5 → 2 → 0.75 → 1），弹提示
+    private func cycleConceptRate() {
+        let steps = [1.0, 1.25, 1.5, 2.0, 0.75]
+        let i = steps.firstIndex(of: playbackRate) ?? 0
+        playbackRate = steps[(i + 1) % steps.count]
+        DYActionHUD.show(rateTitle(playbackRate), icon: "speedometer")
+    }
+
     /// 极简模式：视频进度画成包住圆形入口的外圈。从 12 点方向顺时针走；拖动进度时变粗变亮。
     /// 进度每 0.25 秒更新一次：只让这颗小视图订阅 DDRailProgress，别挂在根视图上（否则整屏跟着重算，1.3.13 卡顿主因）。
     private var railProgressRing: some View {
@@ -2715,9 +3139,17 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         minimalModuleButton(edge: edge, opensUpward: opensUpward)
     }
 
-    private var liveChannelActions: some View {
+    @ViewBuilder private var liveChannelActions: some View {
+        if chromeMode == .conceptRail {
+            // 概念简洁：搜索 / 静音 / 设置都在导航胶囊的「更多」里，这里不再放更多
+            DYRailCapsule(slots: liveChannelSlots, concept: true).themeShadow(.mediaLabel)
+        } else {
+            liveChannelColumn
+        }
+    }
+    private var liveChannelSlots: [DYRailSlot] {
         let fg = theme.media.onMedia.color(for: scheme)
-        return DYRailColumn(slots: [
+        return [
             DYRailSlot(id: "douyin.live.rail.recommend", icon: DYTab.recommend.symbol, text: "推荐", tint: fg, label: "推荐") {
                 tapChannel(.recommend, switchTab: selectTab)
             },
@@ -2730,7 +3162,10 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             DYRailSlot.fit(fill: live.fillScreen, tint: fg, id: "douyin.live.rail.fill") {
                 withAnimation(.easeInOut(duration: 0.2)) { live.fillScreen.toggle() }
             },
-        ], tint: fg, moreID: "douyin.live.rail.more") {
+        ]
+    }
+    private var liveChannelColumn: some View {
+        DYRailColumn(slots: liveChannelSlots, tint: theme.media.onMedia.color(for: scheme), moreID: "douyin.live.rail.more") {
             Button("搜索", systemImage: "magnifyingglass") { openSearch() }
             Toggle("静音", systemImage: "speaker.slash", isOn: $live.muted)
             Button("重新连接", systemImage: "arrow.clockwise") { live.retry() }
@@ -2816,8 +3251,10 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                      arrowEdge: opensUpward ? .bottom : (edge == .trailing ? .trailing : .leading)) {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(DYTab.allCases, id: \.self) { target in
-                        minimalMenuRow(target == .recommend && tab == .recommend ? "刷新推荐" : target.title,
-                                       target == .recommend && tab == .recommend ? "arrow.clockwise" : target.symbol,
+                        // 当前所在模块的那一行变成「刷新关注 / 刷新推荐」，和推荐页完全同一套逻辑。
+                        let refreshable = target == tab && target != .live
+                        minimalMenuRow(refreshable ? "刷新\(target.title)" : target.title,
+                                       refreshable ? "arrow.clockwise" : target.symbol,
                                        selected: tab == target, id: "douyin.module.item.\(target)") {
                             tapChannel(target, switchTab: selectTab)
                         }
@@ -2897,7 +3334,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                         Text(e).font(.footnote).multilineTextAlignment(.center)
                             .foregroundStyle(Color.secondary)
                         HStack {
-                            Button("重试") { Task { await feed.loadMore(bridge); currentID = feed.items.first?.id } }
+                            Button("重试") { Task { await retryEmptyRecommendations() } }
                                 .buttonStyle(.borderedProminent)
                             Button("打开网页版") { web = DYWebTarget(url: DouyinWeb.home) }
                                 .buttonStyle(.bordered)
@@ -2957,6 +3394,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                            moreExtras: extras,
                            onEnded: { playNext(after: item.id) })
             .environment(\.dyOfflineVideoPlayback, offlinePlaybackContext(for: item))
+            .environment(\.dyPiPChain, DYPiPChain.Hooks(next: { await pipNext(after: $0) }, settle: { pipSettle($0, $1) }))
     }
 
     private func rateTitle(_ r: Double) -> String { r == 1 ? "正常速度" : String(format: "%g 倍速", r) }
@@ -3063,21 +3501,64 @@ struct DDClassicTopInset: ViewModifier {
 /// - rail 简洁：页签收进右侧功能栏的圆形模块入口，搜索进该入口的菜单
 /// - minimal 极简：同简洁，并且隐藏作者和标题
 enum DDChromeMode: String, CaseIterable, Identifiable {
-    case classic, rail, minimal, duoClassic
+    case classic, rail, minimal, duoClassic, concept, conceptRail
     static let key = "douyin_chrome_mode_v1"
     var id: String { rawValue }
     var title: String {
-        switch self { case .classic: "默认"; case .rail: "简洁"; case .minimal: "极简"; case .duoClassic: "经典" }
+        switch self { case .classic: "默认"; case .rail: "简洁"; case .minimal: "极简"; case .duoClassic: "经典"; case .concept: "概念（旧）"; case .conceptRail: "概念" }
     }
     var symbol: String {
-        switch self { case .classic: "rectangle.topthird.inset.filled"; case .rail: "sidebar.right"; case .minimal: "rectangle"; case .duoClassic: "play.rectangle.on.rectangle" }
+        switch self { case .classic: "rectangle.topthird.inset.filled"; case .rail: "sidebar.right"; case .minimal: "rectangle"; case .duoClassic: "play.rectangle.on.rectangle"; case .concept: "capsule.portrait"; case .conceptRail: "capsule.portrait" }
     }
-    var usesRail: Bool { self == .rail || self == .minimal }
+    /// 概念模式沿用经典的整套交互（系统 Tab、左右滑切频道、经典评论/分享面板），只换首页的按钮列和底栏。
+    /// 所有「是不是经典」的判断都走这里，别再直接比 duoClassic。
+    static func isClassic(_ raw: String) -> Bool { raw == duoClassic.rawValue || raw == concept.rawValue }
+    static func isConcept(_ raw: String) -> Bool { raw == concept.rawValue }
+    /// 概念简洁：交互照简洁（进度画在胶囊外圈、左右滑快进），外观换成概念的两根胶囊
+    var usesRail: Bool { self == .rail || self == .minimal || self == .conceptRail }
+    /// 设置里能选的模式：旧「概念」（走经典那套）已下线，只留原「概念简洁」并改名叫「概念」
     static var availableCases: [Self] {
-        if #available(iOS 27.1, *) { return allCases }
+        if #available(iOS 27.1, *) { return allCases.filter { $0 != .concept } }
         return [.classic, .rail, .minimal]
     }
     var hidesInfo: Bool { self == .minimal }
+    /// 之前选了旧「概念」的用户：启动时改成现在的「概念」（原概念简洁）
+    static func migrateRetiredModes(_ defaults: UserDefaults = .standard) {
+        guard defaults.string(forKey: key) == concept.rawValue else { return }
+        defaults.set(conceptRail.rawValue, forKey: key)
+    }
+}
+
+/// 3.0 起的新默认：界面「概念」+ 黑边「封面模糊」。新装和从旧版升级上来的都只切一次，
+/// 之后在设置里改回别的就不再动；切过的在首页提示一句可以在设置里换。
+enum DDNewDefaults {
+    static let appliedKey = "douduo_defaults_sidebar_layout_applied"
+    static let noticeKey = "douduo_defaults_2_4_0_notice"
+    static let notice = "已换成侧边栏布局 · 可在设置 → 界面里切换"
+
+    static func apply(_ d: UserDefaults = .standard) {
+        guard !d.bool(forKey: appliedKey) else { return }
+        d.set(true, forKey: appliedKey)
+        var changed = false
+        // 概念模式要 iOS 27.1（液态玻璃）；更低的系统设置里本来就选不到，保持原样
+        if DDChromeMode.availableCases.contains(.duoClassic), d.string(forKey: DDChromeMode.key) != DDChromeMode.duoClassic.rawValue {
+            d.set(DDChromeMode.duoClassic.rawValue, forKey: DDChromeMode.key)
+            changed = true
+        }
+        if d.object(forKey: DYLetterboxFill.key) as? Bool != true {
+            d.set(true, forKey: DYLetterboxFill.key)
+            changed = true
+        }
+        if changed { d.set(true, forKey: noticeKey) }
+    }
+
+    /// 首页出来后提示一次（晚一点，免得跟「已静音播放」挤在一起）
+    @MainActor static func announce(_ feed: DYFeedModel) {
+        let d = UserDefaults.standard
+        guard d.bool(forKey: noticeKey) else { return }
+        d.removeObject(forKey: noticeKey)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { feed.showToast(notice) }
+    }
 }
 
 /// 当前安装的版本号与构建号，读自 Info.plist。
@@ -3220,7 +3701,7 @@ struct DYVideoPage: View {
 
     var body: some View {
         Group {
-            if #available(iOS 27.1, *), chromeModeRaw == DDChromeMode.duoClassic.rawValue {
+            if #available(iOS 27.1, *), DDChromeMode.isClassic(chromeModeRaw) {
                 DYClassicVideoPage(item: item, isCurrent: isCurrent && !searchCoversVideo && !filterPresented, insets: insets, resume: resume,
                     liked: liked, collected: collected, onLike: onLike, onCollect: onCollect,
                     onDoubleTap: onDoubleTap, onComments: onComments, onAuthor: onAuthor,
@@ -3236,6 +3717,16 @@ struct DYVideoPage: View {
             }
         }
         .modifier(DYForwardFeedbackPresentation(bottomInset: insets.bottom, isCurrent: isCurrent))
+        .onAppear {
+            if isCurrent { DYTwoFingerCurrentVideo.author = item.author; DYTwoFingerCurrentVideo.video = item }
+            if isCurrent, bridge != nil { DYForwardWebModel.cachedNative.preload(item.webURL) }
+        }
+        .onChange(of: isCurrent) { _, on in
+            if on { DYTwoFingerCurrentVideo.author = item.author; DYTwoFingerCurrentVideo.video = item }
+            // 转发朋友提前备好：停在这条 3 秒后后台把官网分享页和朋友名单准备好，点转发直接出
+            if on, bridge != nil { DYForwardWebModel.cachedNative.preload(item.webURL) }
+            else if !on { DYForwardWebModel.cachedNative.cancelPreload(item.webURL) }
+        }
     }
 }
 
@@ -3253,7 +3744,7 @@ struct DouyinFeedScreen: View {
     @StateObject private var shared = DYFeedShared()
     var body: some View {
         Group {
-            if #available(iOS 27.1, *), chromeModeRaw == DDChromeMode.duoClassic.rawValue {
+            if #available(iOS 27.1, *), DDChromeMode.isClassic(chromeModeRaw) {
                 DYClassicFeedScreen(bridge: shared.bridge, feed: shared.feed)
             } else {
                 DYUpstreamFeedScreen(bridge: shared.bridge, feed: shared.feed)
@@ -3265,7 +3756,7 @@ struct DouyinFeedScreen: View {
         .background(alignment: .topLeading) {
             DYDMMonitorHost()
         }
-        .task { DYLaunchMute.announce(shared.feed) }
+        .task { DYLaunchMute.announce(shared.feed); DDNewDefaults.announce(shared.feed) }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             DYLaunchMute.announce(shared.feed)
         }
@@ -3273,7 +3764,7 @@ struct DouyinFeedScreen: View {
 }
 
 extension DYLaunchMute {
-    static let notice = "已静音播放 · 在菜单里可取消静音"
+    static let notice = "已静音播放 · 按音量键或在菜单里取消静音"
     /// 开着「默认静音」且当前确实静音时才提示（用户在菜单里取消了静音就不再提示）
     @MainActor static func announce(_ feed: DYFeedModel) {
         guard UserDefaults.standard.bool(forKey: key), UserDefaults.standard.bool(forKey: mutedKey) else { return }
@@ -3289,6 +3780,9 @@ extension EnvironmentValues {
 
 @available(iOS 27.1, *)
 struct DYClassicFeedScreen: DYRecommendFeedHost {
+    @AppStorage(DDChromeMode.key) private var chromeModeRaw = DDChromeMode.classic.rawValue
+    /// 概念模式：经典交互 + 右下角竖胶囊导航、无底板按钮列（见 DYConceptChrome.swift）
+    private var conceptMode: Bool { DDChromeMode.isConcept(chromeModeRaw) }
     init(bridge: DouyinBridge, feed: DYFeedModel) {
         self.bridge = bridge
         self.feed = feed
@@ -3305,6 +3799,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     @AppStorage("douyin_muted_v1") private var muted = false
     @AppStorage("douyin_bg_play_v1") private var bgPlay = false
     @AppStorage("douyin_autoplay_v1") private var autoNext = false
+    @AppStorage(DYOrientationLock.key) private var orientationLock = DYOrientationLock.auto.rawValue
     @AppStorage(DYVideoFit.preferenceKey) private var autoFit = true
     @Environment(\.appTheme) private var theme
     @Environment(\.colorScheme) private var scheme
@@ -3361,7 +3856,18 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     private var statusBarImmersive: Bool {
         guard mainTab == .home else { return false }
         let menuImmersive = DYImmersiveState.shared.on && tab != .live && !DYPlaybackVisibility.shared.paused
-        return cleanScreen || menuImmersive
+        // 概念模式：只在 Duo 外屏播放时藏时间 / 信号，暂停或盖着别的页面时再显示；直板机、Duo 内屏不藏
+        let conceptPlaying = conceptMode && tab != .live && !overlayOpen && !showSettings
+            && !DYPlaybackVisibility.shared.paused && DYDuoMetrics.isDuoHardware && hingeClosed
+        // 设置「外屏显示时间 / 电池」打开时，外屏一律不藏
+        if DYDuoMetrics.isDuoHardware && hingeClosed && outerStatusShown { return false }
+        // 直板机沉浸也照常显示时间 / 电池；Duo 沉浸照旧藏
+        return (DYDuoMetrics.isDuoHardware && (cleanScreen || menuImmersive)) || conceptPlaying
+    }
+    @AppStorage(DYDuoStatusPrefs.outerShowKey) private var outerStatusShown = false
+    /// 概念模式 Duo 外屏：消息 / 我的也藏时间 / 信号
+    private var coverStatusHidden: Bool {
+        conceptMode && DYDuoMetrics.isDuoHardware && hingeClosed && !outerStatusShown && (showMessages || showMine)
     }
     private var showMine: Bool {
         get { mainTab == .mine }
@@ -3440,6 +3946,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
 
     var body: some View {
         systemTabs
+        .dyTwoFingerSwipe(enabled: twoFingerEnabled) { handleTwoFinger($0) }
+        .dyGestureGuide(eligible: twoFingerEnabled && authorTarget == nil, channels: DYClassicChannelDrag.order.map(\.title))
         .modifier(DYSearchPresentation(bridge: bridge, session: $searchSession, isSplit: $searchIsSplit,
                                       onOpen: { showComments = false }))
         .environment(\.dyOpenLiveRoom, { room in
@@ -3464,15 +3972,6 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             #endif
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: DYLaunchMute.sessionOptions)
             try? AVAudioSession.sharedInstance().setActive(true)
-            #if DEBUG
-            if ProcessInfo.processInfo.environment["DOUDUO_SELFTEST"] == "1" { Task { await DDSelfTest.run(bridge) } }
-            if ProcessInfo.processInfo.environment["DOUDUO_APITEST"] == "1" { Task { await DDApiProbe.run(bridge) } }
-            if ProcessInfo.processInfo.environment["DOUDUO_SEARCHCAT"] == "1" { Task { await DDSearchCatProbe.run(bridge) } }
-            if ProcessInfo.processInfo.environment["DOUDUO_IMREAD"] == "1" { Task { await DDIMReadProbe.run() } }
-            if ProcessInfo.processInfo.environment["DOUDUO_CLIENTAB"] == "1" { Task { await DDClientABProbe.run() } }
-            if let t = ProcessInfo.processInfo.environment["DOUDUO_IMSEND"], !t.isEmpty { Task { await DDIMSendProbe.run(t) } }
-            if let js = ProcessInfo.processInfo.environment["DOUDUO_CHATJS"], !js.isEmpty { Task { await DDChatJSProbe.run(js) } }
-            if ProcessInfo.processInfo.environment["DOUDUO_LIVEPROBE"] == "1" { Task { await DDFeatureProbe.run(bridge, live: live) } }
             if let spec = ProcessInfo.processInfo.environment["DOUDUO_AUTOSWIPE"] {
                 let parts = spec.split(separator: ",").compactMap { Double($0) }
                 let count = Int(parts.first ?? 3), dwell = parts.count > 1 ? parts[1] : 3
@@ -3486,6 +3985,15 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                     DYLiveModel.log("DDAUTOSWIPE done n=\(count)")
                 }
             }
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["DOUDUO_SELFTEST"] == "1" { Task { await DDSelfTest.run(bridge) } }
+            if ProcessInfo.processInfo.environment["DOUDUO_APITEST"] == "1" { Task { await DDApiProbe.run(bridge) } }
+            if ProcessInfo.processInfo.environment["DOUDUO_SEARCHCAT"] == "1" { Task { await DDSearchCatProbe.run(bridge) } }
+            if ProcessInfo.processInfo.environment["DOUDUO_IMREAD"] == "1" { Task { await DDIMReadProbe.run() } }
+            if ProcessInfo.processInfo.environment["DOUDUO_CLIENTAB"] == "1" { Task { await DDClientABProbe.run() } }
+            if let t = ProcessInfo.processInfo.environment["DOUDUO_IMSEND"], !t.isEmpty { Task { await DDIMSendProbe.run(t) } }
+            if let js = ProcessInfo.processInfo.environment["DOUDUO_CHATJS"], !js.isEmpty { Task { await DDChatJSProbe.run(js) } }
+            if ProcessInfo.processInfo.environment["DOUDUO_LIVEPROBE"] == "1" { Task { await DDFeatureProbe.run(bridge, live: live) } }
             #if DEBUG
             if ProcessInfo.processInfo.environment["DOUDUO_APISCAN"] == "1" { Task { await DYApiScanner.run(bridge) } }
             if ProcessInfo.processInfo.environment["DOUDUO_CPROBE"] == "1" { Task { await DYCommentApiProbe.run(bridge) } }
@@ -3527,9 +4035,14 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                 }
                 // 恢复的会话里「当前条之后」是上次的排法：按现在的方向 / 比例重排（当前这条不动）
                 if currentIndex != nil { feed.remix(after: currentIndex, keepAll: true) }
-                await feed.loadMore(bridge)
+                // 冷启动先把缓存里的当前条挂上播放器，联网拉推荐放后台。
+                // 原来 await loadMore 会堵住 focusCurrent：接口没回来连缓存视频都不起播。
                 if currentID == nil { currentID = feed.items.first?.id }
                 focusCurrent()
+                Task { @MainActor in
+                    await feed.loadMore(bridge)
+                    if currentID == nil { currentID = feed.items.first?.id }
+                }
             }
             #if DEBUG
             // 用真实作品详情复验元数据显示，不造预览数据、不做账号互动。
@@ -3623,6 +4136,9 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         .onReceive(DYOfflineDownloads.shared.$isOffline.removeDuplicates()) { offline in
             Task { await updateOfflineFeed(offline) }
         }
+        .onReceive(DYOfflineDownloads.shared.$reachabilityTick) { _ in
+            Task { await recoverStuckEmptyFeed() }
+        }
         .onReceive(DYOfflineDownloads.shared.$storageRevision) { _ in
             Task { await refreshOfflineQueueIfNeeded() }
         }
@@ -3633,6 +4149,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             preloader.clear()
             DDPlayback.shared.endSettingsCover(settingsCoverID)
         }
+        .environment(\.dyOpenCommentAuthor, { a in showComments = false; authorTarget = a })
         .environment(\.dyOpenSettings, { showSettings = true })
         .sheet(isPresented: $showSettings, onDismiss: {
             DDPlayback.shared.endSettingsCover(settingsCoverID)
@@ -3644,6 +4161,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                 .onAppear { DDPlayback.shared.beginSettingsCover(settingsCoverID) }
         }
         .fullScreenCover(item: $web, onDismiss: {
+            // 人还在直播间里（点礼物去官网）时只关网页：重置直播会把人甩出直播间
+            if tab == .live, live.entered { return }
             // 网页里可能登录 / 过了验证：重开签名页，先重新读登录态，再刷推荐
             reloadAfterLogin()
         }) { t in
@@ -3655,7 +4174,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             followList.resetModel()
             followCurrentID = nil
         }
-        .task { await refreshNoticeUnread() }
+        .task { await pollNoticeUnread() }
         .task {
             #if DEBUG
             // 模拟器无触摸输入：DOUDUO_MSGTEST=1 → 起播后自动打开消息页
@@ -3715,7 +4234,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                         .environment(\.duoInlineVideoNavigation, sidePanelOpen || hidesCommentStatus)
                         .environment(\.duoVisibleVideo, $visibleVideo)
                         .environment(\.duoCleanScreen, cleanScreen)
-                        .environment(\.dyClassicBottomBar, hidesVideoChrome || cleanScreen ? 0 : DYClassicBottomBarHeight)
+                        .environment(\.dyClassicBottomBar, conceptMode || hidesVideoChrome || cleanScreen ? 0 : DYClassicBottomBarHeight)
+                        .environment(\.dyConceptChrome, conceptMode)
                         // Non-folding devices use the custom header. An empty native
                         // navigation bar would intercept its taps and cover Search.
                         .toolbarVisibility(liveRoomOpen || !DYDuoMetrics.isDuoHardware ? .hidden : .visible, for: .navigationBar)
@@ -3737,8 +4257,40 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             forwardedChat = receipt
             mainTab = .messages
         })
-        .overlay(alignment: .bottom) {
-            if !DYClassicBarState.shared.hidden.contains(mainTab) {
+        .overlay(alignment: conceptMode ? Alignment.bottomTrailing : .bottom) {
+            if conceptMode {
+                if !DYClassicBarState.shared.hidden.contains(mainTab) {
+                    DYConceptNavCapsule(channel: mainTab == .home ? tab : nil, mineSelected: mainTab == .mine,
+                                        messagesSelected: mainTab == .messages,
+                                        unread: noticeUnread, immersive: cleanScreen && mainTab == .home,
+                                        onChannel: { c in
+                                            // 从「我的 / 消息」回首页：只回到原频道，不顺手触发「再点推荐 = 刷新」
+                                            if mainTab != .home {
+                                                mainTab = .home
+                                                if c != tab { tapChannel(c) }
+                                            } else { tapChannel(c) }
+                                        },
+                                        onMessages: { mainTab = .messages },
+                                        onMine: { mainTab = .mine },
+                                        onImmersive: {
+                                            if mainTab != .home { mainTab = .home }
+                                            cleanScreen.toggle()
+                                        }, moreItems: conceptMoreItems,
+                                        showsChannels: false, onHome: { mainTab = .home },
+                                        onSettings: { showSettings = true })
+                        .ignoresSafeArea(.container, edges: [.bottom, .trailing])
+                }
+            } else if mainTab == .home && !cleanScreen && !hidesVideoChrome {
+                // 截图布局：右侧竖向胶囊侧边栏替代底部文字栏
+                DYClassicSideBar(tab: mainTab, channelIsFollow: tab == .follow, unread: noticeUnread,
+                                 onHome: { if tab != .recommend { tapChannel(.recommend) } },
+                                 onFriends: { tapChannel(.follow) },
+                                 onMessages: { mainTab = .messages },
+                                 onMine: { mainTab = .mine }) { moreExtrasMenu }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .padding(.trailing, 10)
+                    .padding(.bottom, 70)
+            } else if !DYClassicBarState.shared.hidden.contains(mainTab) {
                 DYClassicBottomBarHost(tab: mainTab, unread: noticeUnread, immersive: cleanScreen && mainTab == .home,
                                    onSelect: { target in
                                        mainTab = target
@@ -3849,6 +4401,38 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     private func tapChannel(_ target: DYTab) {
         guard !channelSettling else { return }
         tapChannel(target, switchTab: selectTab)
+    }
+
+    // MARK: 双指滑动（上：作者主页；下：收起主页 / 沉浸；左右：切分类，顺序同经典频道条）
+
+    /// 只在「首页」标签；搜索 / 设置 / 消息 / 登录 / 网页 / 直播间 / 作者作品全屏 盖着时不接
+    private var twoFingerEnabled: Bool {
+        mainTab == .home && !showSearch && !showSettings && !showMessages && !showAppLogin && web == nil
+            && !hashtagFilterPresented && !liveRoomOpen && !authorWorkOpen
+    }
+
+    private func handleTwoFinger(_ dir: DYTwoFingerSwipe.Direction) {
+        let act = DYTwoFingerSwipe.action(dir, authorOpen: authorTarget != nil, current: tab, order: DYClassicChannelDrag.order,
+                                       choice: DYTwoFingerSwipe.choice(for: dir))
+        DYLiveModel.log("DDTWO dir=\(dir) tab=\(tab) act=\(act) screen=classic")
+        switch act {
+        case .openAuthor:
+            guard tab != .live, let a = (tab == .recommend ? current?.author : (visibleVideo?.author ?? DYTwoFingerCurrentVideo.author)) else { return }
+            showComments = false
+            authorTarget = a
+        case .closeAuthor:
+            withAnimation(.snappy) { authorTarget = nil }
+        case .toggleImmersive:
+            guard tab != .live else { return }
+            withAnimation(.easeOut(duration: 0.2)) { cleanScreen.toggle() }
+        case .toggleComments:
+            guard tab != .live, commentAweme != nil else { return }
+            authorTarget = nil
+            withAnimation(.snappy) { showComments.toggle() }
+        case .switchTab(let t):
+            selectTab(t)
+        case .none: break
+        }
     }
 
     private func selectTab(_ target: DYTab) {
@@ -4024,6 +4608,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                 .offset(y: anchorsHeaderToWindow ? -header.frame(in: .global).minY : 0)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("douyin.feed.header")
+                // 概念模式顶栏同经典（关注 / 推荐 / 直播 / 搜索）
                 .opacity(cleanScreen || liveRoomOpen || presentsLandscapeComments ? 0 : 1)
                 .allowsHitTesting(!cleanScreen && !liveRoomOpen && !(compactDuoHeader && showComments))
                 .accessibilityHidden(cleanScreen || liveRoomOpen || presentsLandscapeComments)
@@ -4034,8 +4619,16 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         // home-indicator inset once, inside each page, rather than twice.
         .ignoresSafeArea(.container)
         .onChange(of: tab) { _, t in
-            if t == .recommend { focusCurrent() } else { preloader.clear() }
-            if t != .live { live.stop() }
+            // 经典界面的清屏状态也跟着重置，进关注一定看得见按钮。
+            if t == .follow { cleanScreen = false }
+            // 关注流复用同一个预热池，切过去不清；只有进直播才收掉短视频播放器。
+            if t == .follow { DYImmersiveState.shared.on = false }
+            if t == .recommend { focusCurrent() } else if t == .live { preloader.clear() }
+            if t != .live {
+                live.stop()
+                // 从横屏直播间直接切走也要回竖屏，别把直播间的方向锁带到推荐页。
+                if DYLiveOrientation.shared.landscape { DYLiveOrientation.shared.exit() }
+            }
         }
         .onChange(of: live.entered) { _, entered in
             guard !entered, liveFromFeed else { return }
@@ -4046,7 +4639,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         .onChange(of: tab) { _, t in if t != .live { liveFromFeed = false } }
         // 沉浸模式（底栏按钮或更多菜单）同时藏时间 / 信号（根视图按 DDStatusBarPolicy 藏）
         .onChange(of: statusBarImmersive, initial: true) { _, on in DDStatusBarPolicy.shared.immersive = on }
-        .onDisappear { DDStatusBarPolicy.shared.immersive = false }
+        .onChange(of: coverStatusHidden, initial: true) { _, on in DDStatusBarPolicy.shared.concept = on }
+        .onDisappear { DDStatusBarPolicy.shared.immersive = false; DDStatusBarPolicy.shared.concept = false }
         .navigationDestination(item: Binding(get: { supportsSidePanel ? nil : authorTarget }, set: { if !supportsSidePanel { authorTarget = $0 } })) { a in
             DYAuthorScreen(bridge: bridge, author: a, onWeb: { u in web = DYWebTarget(url: u) },
                            onWorkPresentationChange: { authorWorkOpen = $0 })
@@ -4113,6 +4707,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                        } : nil)
         case .follow:
             DYFollowFeed(bridge: bridge, insets: insets, active: audible && web == nil && !overlayOpen,
+                         sharedPreloader: preloader,
                          onAuthor: { a in authorTarget = a.author },
                          onLogin: { showAppLogin = true },
                          onToast: { showToast($0) },
@@ -4142,7 +4737,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                         Text(e).font(.footnote).multilineTextAlignment(.center)
                             .foregroundStyle(Color.secondary)
                         HStack {
-                            Button("重试") { Task { await feed.loadMore(bridge); currentID = feed.items.first?.id } }
+                            Button("重试") { Task { await retryEmptyRecommendations() } }
                                 .buttonStyle(.borderedProminent)
                             Button("打开网页版") { web = DYWebTarget(url: DouyinWeb.home) }
                                 .buttonStyle(.bordered)
@@ -4205,24 +4800,50 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                                endChannelDrag(translation: dx, predicted: predicted, width: width, cancelled: cancelled)
                            } : nil)
             .environment(\.dyOfflineVideoPlayback, offlinePlaybackContext(for: item))
+            .environment(\.dyPiPChain, DYPiPChain.Hooks(next: { await pipNext(after: $0) }, settle: { pipSettle($0, $1) }))
     }
 
     /// 经典顶栏「更多」：铺满宽度 / 静音 / 听书 / 自动连播在表层，其余全在设置页（刷新推荐 / 弹幕 / 界面不在这里重复）。
+    /// 概念模式「更多」面板：经典「更多」原有的开关（关注 / 搜索在顶栏，沉浸 / 设置在胶囊上）。
+    private var conceptMoreItems: [DYConceptMoreItem] {
+        // 关注 / 搜索在顶栏，沉浸 / 设置在胶囊上，这里只留各开关
+        var out: [DYConceptMoreItem] = []
+        if DYVideoFit.showsLabeledControl(on: .classicMore) {
+            out.append(DYConceptMoreItem(id: DYVideoFit.moreIdentifier, title: "铺满", icon: "rectangle.expand.vertical",
+                                         isOn: autoFit, closes: false) { autoFit.toggle() })
+        }
+        out += [
+            DYConceptMoreItem(id: "douyin.quick.muted", title: "静音", icon: muted ? "speaker.slash.fill" : "speaker.wave.2",
+                              isOn: muted, closes: false) { muted.toggle() },
+            DYConceptMoreItem(id: "douyin.quick.bgplay", title: "听书", icon: "headphones",
+                              isOn: bgPlay, closes: false) { bgPlay.toggle() },
+            DYConceptMoreItem(id: "douyin.quick.autonext", title: "连播", icon: "play.square.stack",
+                              isOn: autoNext, closes: false) { autoNext.toggle() },
+            {
+                let o = DYOrientationLock(rawValue: orientationLock) ?? .auto
+                return DYConceptMoreItem(id: DYOrientationLock.moreIdentifier, title: o.shortTitle, icon: o.icon,
+                                         isOn: o != .auto, closes: false) { DYOrientationLock.set(o.next) }
+            }(),
+        ]
+        return out
+    }
+
     @ViewBuilder
     private var moreExtrasMenu: some View {
         Section {
             if DYVideoFit.showsLabeledControl(on: .classicMore) {
-                Toggle(isOn: $autoFit) {
+                Toggle(isOn: DYActionHUD.announcing($autoFit, DYVideoFit.title)) {
                     Label(DYVideoFit.title, systemImage: "arrow.up.left.and.arrow.down.right")
                 }
                 .accessibilityIdentifier(DYVideoFit.moreIdentifier)
             }
-            Toggle(isOn: $muted) { Label("静音", systemImage: "speaker.slash") }
+            Toggle(isOn: DYActionHUD.announcing($muted, "静音")) { Label("静音", systemImage: "speaker.slash") }
                 .accessibilityIdentifier("douyin.quick.muted")
-            Toggle(isOn: $bgPlay) { Label("听书模式（后台播放）", systemImage: "headphones") }
+            Toggle(isOn: DYActionHUD.announcing($bgPlay, "听书")) { Label("听书模式（后台播放）", systemImage: "headphones") }
                 .accessibilityIdentifier("douyin.quick.bgplay")
-            Toggle(isOn: $autoNext) { Label("自动连播", systemImage: "play.square.stack") }
+            Toggle(isOn: DYActionHUD.announcing($autoNext, "连播")) { Label("自动连播", systemImage: "play.square.stack") }
                 .accessibilityIdentifier("douyin.quick.autonext")
+            DYOrientationLockMenu()
         }
         Section { DYSettingsButton() }
     }
@@ -4234,6 +4855,7 @@ private extension Double {
 }
 
 struct DYUpstreamVideoPage: View {
+    @Environment(\.dyConceptRailLayout) private var conceptRailLayout
     @Environment(\.dyStandaloneBackIdentifier) private var backIdentifier
     @Environment(\.dyOfflineVideoPlayback) private var offlinePlayback
     private var usesOfflineFile: Bool { offlinePlayback?.inLibrary == true }
@@ -4284,6 +4906,9 @@ struct DYUpstreamVideoPage: View {
     @AppStorage("douyin_bg_play_v1") private var bgPlay = false
     @State private var heart = false
     @State private var shareCoversOfflineVideo = false
+    /// 概念简洁：转发对话框开着没有、分享键在屏幕上的位置（对话框的尖角指着它）
+    @State private var showForwardBubble = false
+    @State private var shareAnchor: CGRect = .zero
     @State private var saving = false
     @FocusState private var danmakuFocused: Bool
     @StateObject private var dm = DYDanmakuModel()
@@ -4329,34 +4954,37 @@ struct DYUpstreamVideoPage: View {
                 // 长视频：整条缓存好了本地播，没缓存好就走重定向地址流播（1–2 秒起播）。
                 let url = usesOfflineFile ? source : (DYVideoCache.localURL(item.id) ?? source)
                 // 复用影库播放器：横滑快进（带预览缩略图）、双击、长按 2 倍速、竖滑切视频、底部可拖进度条、VLC 兜底
-                PlayerPage.external(id: item.id, title: item.desc, url: url, durationSec: item.duration,
-                                    isActive: isCurrent && !shareCoversOfflineVideo, topInset: insets.top, bottomInset: insets.bottom,
-                                    resumePosition: resume, compactChrome: true,
-                                    preparedPlayer: usesOfflineFile ? nil : { preloader.take(item.id) },
-                                    returnPlayer: usesOfflineFile ? nil : { preloader.giveBack(item.id, $0) },
-                                    onEnded: autoNext ? onEnded : nil,
-                                    onDoubleTap: {
-                                        onDoubleTap()
-                                        heart = true
-                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { heart = false }
-                                    },
-                                    onSavePosition: onSavePosition, onClose: {}, fillWidth: autoFit,
-                                    onFillWidthChange: { autoFit = $0 },
-                                    danmaku: danmakuOn ? dm.items : [],
-                                    altURL: usesOfflineFile ? nil : source,
-                                    quality: item.q,
-                                    fastURL: usesOfflineFile ? nil : item.playFast.flatMap(URL.init(string:)),
-                                    posterURL: usesOfflineFile ? nil : item.cover.flatMap(URL.init(string:)),
-                                    videoAspect: item.height > 0 ? item.width / item.height : 0,
-                                    headEndSeconds: nil,
-                                    continuationURL: nil,
-                                    boost: boost)
-                    .environment(\.duoCleanScreen, immersed)
+                DYDanmakuFed(feed: dm.feed, enabled: danmakuOn) { danmaku in
+                    PlayerPage.external(id: item.id, title: item.desc, url: url, durationSec: item.duration,
+                                        isActive: isCurrent && !shareCoversOfflineVideo, topInset: insets.top, bottomInset: insets.bottom,
+                                        resumePosition: resume, compactChrome: true,
+                                        preparedPlayer: usesOfflineFile ? nil : { preloader.take(item.id) },
+                                        returnPlayer: usesOfflineFile ? nil : { preloader.giveBack(item.id, $0) },
+                                        onEnded: autoNext ? onEnded : nil,
+                                        onDoubleTap: {
+                                            onDoubleTap()
+                                            heart = true
+                                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { heart = false }
+                                        },
+                                        onSavePosition: onSavePosition, onClose: {}, fillWidth: autoFit,
+                                        onFillWidthChange: { autoFit = $0 },
+                                        danmaku: danmaku,
+                                        altURL: usesOfflineFile ? nil : source,
+                                        quality: item.q,
+                                        fastURL: usesOfflineFile ? nil : item.playFast.flatMap(URL.init(string:)),
+                                        posterURL: usesOfflineFile ? nil : item.cover.flatMap(URL.init(string:)),
+                                        videoAspect: item.height > 0 ? item.width / item.height : 0,
+                                        headEndSeconds: nil,
+                                        continuationURL: nil,
+                                        boost: boost)
+                        .environment(\.duoCleanScreen, immersed)
+                }
             } else if usesOfflineFile {
                 ContentUnavailableView("这个离线视频已移除", systemImage: "airplane")
             } else {
                 // 图集也要有背景音乐（原来只翻图、没声音）
                 DYImageGallery(images: item.images,
+                               liveVideos: item.liveVideos ?? [],
                                musicURL: item.musicURL.flatMap(URL.init(string:)),
                                isActive: isCurrent,
                                muted: muted,
@@ -4405,7 +5033,8 @@ struct DYUpstreamVideoPage: View {
                             columnWidth: actionColumnWidth, outerPadding: chromeSidePadding,
                             opticalLeadingInset: theme.media.expandedRailOpticalInset))
                         .modifier(DYRailReservedNudge())
-                        .offset(x: hSize == .compact ? -9 : 0)
+                        // 直板机右侧列贴近屏幕边缘；Duo 外屏保持原来的 -9 内收
+                        .offset(x: hSize == .compact && DYDuoMetrics.isDuoHardware ? -9 : 0)
                         .padding(.bottom, actionsLift)
                 }
                 .padding(.horizontal, chromeSidePadding)
@@ -4413,6 +5042,9 @@ struct DYUpstreamVideoPage: View {
                 .opacity(boost.boosting ? 0 : 1)
                 .animation(.easeOut(duration: 0.15), value: boost.boosting)
             }
+        }
+        .overlay {
+            if conceptStandalone, !commentsOpen { conceptStandaloneRail(fg) }
         }
         .overlay(alignment: .bottom) {
             if dm.showInput, rootRailTab == nil || onBack != nil {
@@ -4423,10 +5055,13 @@ struct DYUpstreamVideoPage: View {
         .preference(key: DYFeedInputActivePreference.self, value: isCurrent && dm.showInput)
         .preference(key: DYFeedComposerPreference.self, value: composerEntry)
         .preference(key: DYFeedRailPreference.self, value: railEntry(fg))
+        .modifier(DYForwardBubblePresentation(item: item, isPresented: $showForwardBubble, anchor: shareAnchor,
+                                              fromOfflineLibrary: usesOfflineFile,
+                                              onlineActionsAllowed: offlinePlayback?.onlineActionsAllowed != false))
         .preference(key: DYTouchpadActionsKey.self, value: isCurrent && onBack == nil ? DYTouchpadActions(id: item.id, view: AnyView(actions(fg))) : nil)
         .animation(.snappy, value: heart)
         .onChange(of: isCurrent) { _, c in
-            if !c { dm.showInput = false }
+            if !c { dm.showInput = false; showForwardBubble = false }
             if c, onBack == nil { DYBoostRouter.shared.adopt(boost) }
         }
         .onAppear { if isCurrent, onBack == nil { DYBoostRouter.shared.adopt(boost) } }
@@ -4446,7 +5081,8 @@ struct DYUpstreamVideoPage: View {
 
     private func railEntry(_ fg: Color) -> [DYFeedRailEntry] {
         guard isCurrent, onBack == nil, let rootRailTab else { return [] }
-        return [DYFeedRailEntry(id: item.id, tab: rootRailTab, actions: AnyView(actions(fg)))]
+        let column = chromeMode == .conceptRail ? AnyView(conceptColumn(fg)) : AnyView(actions(fg))
+        return [DYFeedRailEntry(id: item.id, tab: rootRailTab, actions: column)]
     }
 
     /// 加入稍后再看。抖音确认了才提示成功。
@@ -4470,6 +5106,7 @@ struct DYUpstreamVideoPage: View {
         Task {
             do {
                 try await DYSaver.save(item, fromOfflineLibrary: usesOfflineFile)
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
                 onToast?(item.images.isEmpty ? "视频已保存到相册" : "图集已保存到相册")
             } catch {
                 onToast?("保存失败：\(error.localizedDescription)")
@@ -4478,11 +5115,33 @@ struct DYUpstreamVideoPage: View {
         }
     }
 
+    private var showsDanmakuEntry: Bool { chromeMode == .conceptRail && item.images.isEmpty && bridge != nil }
+
+    private func danmakuEntry(_ fg: Color) -> some View {
+        Button {
+            dm.showInput = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { danmakuFocused = true }
+        } label: {
+            Text("弹").font(.system(size: 15, weight: .bold)).foregroundStyle(fg)
+                .frame(width: 34, height: 34).ddMediaGlassCircle()
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("发弹幕")
+        .accessibilityIdentifier("douyin.danmaku.entry")
+    }
+
     /// 小红书式左下信息区：头像 + 昵称 + 红色「关注」胶囊，下面文案 / 音乐
     private func info(_ fg: Color) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            // 小黄车放在博主名上面
-            if let product = item.product { DYProductPill(product: product, foreground: fg) }
+            // 博主名上面一排：「弹」发弹幕（概念模式没有「更多」菜单，入口放这里，官方同位）、小黄车
+            if item.product != nil || showsDanmakuEntry {
+                HStack(spacing: 8) {
+                    if showsDanmakuEntry { danmakuEntry(fg) }
+                    if let product = item.product { DYProductPill(product: product, foreground: fg) }
+                }
+                // 直板机横屏时这一行贴左缘，正好压在灵动岛上：相交就整行往屏内让开
+                .modifier(DYIslandSideAvoid())
+            }
             HStack(spacing: 8) {
                 Button(action: { if !boost.blocksTap { onAuthor() } }) {
                     HStack(spacing: 8) {
@@ -4528,9 +5187,12 @@ struct DYUpstreamVideoPage: View {
     /// 小红书式右侧栏：一根竖向液态玻璃胶囊（赞 / 评论 / 收藏 / 搜索，数字在图标下），下方单独一颗「更多」圆按钮
     @Environment(\.dyRootRailTab) private var rootRailTab
 
+    /// 概念简洁里不在首页按钮列里的视频（朋友发的、博主主页、我的作品、搜索…）：按钮列自己画，和首页同位置同尺寸
+    private var conceptStandalone: Bool { chromeMode == .conceptRail && (rootRailTab == nil || onBack != nil) }
+
     private func actionRail(_ fg: Color, edge: HorizontalEdge) -> some View {
         Group {
-            if rootRailTab != nil && onBack == nil {
+            if (rootRailTab != nil && onBack == nil) || conceptStandalone {
                 Color.clear.frame(width: actionColumnWidth, height: 0).allowsHitTesting(false)
             } else {
                 actions(fg)
@@ -4542,30 +5204,52 @@ struct DYUpstreamVideoPage: View {
         .padding(.horizontal, hSize == .compact ? 9 : 0)
     }
 
+    /// 简洁 / 极简：点开的视频（搜索、博主主页、我的、消息）没有底部进度条，
+    /// 进度画在返回键外圈——跟首页模块入口同一颗进度环（同尺寸、同线宽、同颜色）。
+    private func backButton(_ fg: Color, _ onBack: @escaping () -> Void) -> some View {
+        ZStack {
+            Button(action: onBack) {
+                Image(systemName: "chevron.backward")
+                    .font(.title2.weight(.medium))
+                    .foregroundStyle(fg)
+                    .frame(width: DDRailMetrics.entryDiameter, height: DDRailMetrics.entryDiameter)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .ddMediaGlassCircle()   // 亮色模式下视频上的玻璃控件仍保持暗色
+            if chromeMode.usesRail && !usesOfflineFile {
+                DDRailProgressRing(show: isCurrent, fg: fg)
+            }
+        }
+        .frame(width: DDRailMetrics.entryDiameter, height: DDRailMetrics.entryDiameter)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("返回上一层")
+        .accessibilityIdentifier(backIdentifier)
+    }
+
+    /// 概念简洁的单独视频：按钮列和首页 conceptTopRail 同一套位置（列中心对齐屏幕中心、右缘对齐），返回键独立放在点赞上面
+    private func conceptStandaloneRail(_ fg: Color) -> some View {
+        GeometryReader { screen in
+            let h = screen.size.height
+            let layout = DYConceptRailLayout.forScreen(height: h, avatar: false)
+            VStack(spacing: theme.media.actionGroupSpacing) {
+                if let onBack { backButton(fg, onBack).themeShadow(.mediaLabel) }
+                conceptColumn(fg)
+            }
+            .environment(\.dyConceptRailLayout, layout)
+            .padding(.trailing, DYConceptMetrics.edge - (DYRailCapsule.columnWidth - DYConceptMetrics.width) / 2)
+            .padding(.bottom, DYConceptMetrics.centeredRailBottom(screenHeight: h, railHeight: layout.height))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            .animation(.easeOut(duration: 0.2), value: layout)
+        }
+        .ignoresSafeArea()
+        .opacity(boost.boosting ? 0 : 1)
+        .animation(.easeOut(duration: 0.15), value: boost.boosting)
+    }
+
     private func actions(_ fg: Color) -> some View {
         VStack(spacing: theme.media.actionGroupSpacing) {
-            if let onBack {
-                // 简洁 / 极简：点开的视频（搜索、博主主页、我的、消息）没有底部进度条，
-                // 进度画在返回键外圈——跟首页模块入口同一颗进度环（同尺寸、同线宽、同颜色）。
-                ZStack {
-                    Button(action: onBack) {
-                        Image(systemName: "chevron.backward")
-                            .font(.title2.weight(.medium))
-                            .foregroundStyle(fg)
-                            .frame(width: DDRailMetrics.entryDiameter, height: DDRailMetrics.entryDiameter)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .ddMediaGlassCircle()   // 亮色模式下视频上的玻璃控件仍保持暗色
-                    if chromeMode.usesRail && !usesOfflineFile {
-                        DDRailProgressRing(show: isCurrent, fg: fg)
-                    }
-                }
-                .frame(width: DDRailMetrics.entryDiameter, height: DDRailMetrics.entryDiameter)
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("返回上一层")
-                .accessibilityIdentifier(backIdentifier)
-            }
+            if let onBack { backButton(fg, onBack) }
             DYRailCapsule(slots: railSlots(fg), blocksTap: { boost.blocksTap }, boost: boost)
                 .opacity(chromeHidden ? 0 : 1)
                 .allowsHitTesting(!chromeHidden)
@@ -4577,6 +5261,53 @@ struct DYUpstreamVideoPage: View {
             }
         }
         .themeShadow(.mediaLabel)
+    }
+
+    /// 概念 / 概念简洁按钮列：点赞、收藏点完给一句提示（按点之前的状态说结果）
+    private func likeWithHUD() {
+        DYActionHUD.show(liked ? "已取消点赞" : "已点赞", icon: liked ? "heart.slash" : "heart.fill")
+        onLike()
+    }
+    private func collectWithHUD() {
+        DYActionHUD.show(collected ? "已取消收藏" : "已收藏", icon: collected ? "star.slash" : "star.fill")
+        onCollect()
+    }
+
+    /// 概念简洁首页的按钮列：不放头像（左下作者区已有），只有实心图标。尺寸同概念模式，由外壳按屏幕高度给（矮屏自动收）。
+    /// 分享键就是转发（弹对话框）；不感兴趣 / 倍速 / 稍后再看等在导航胶囊的「更多」里。
+    private func conceptColumn(_ fg: Color) -> some View {
+        let l = conceptRailLayout
+        return VStack(spacing: l.spacing) {
+            DYConceptRailButton(icon: "heart.fill", text: DYFormat.count(item.stats.digg + (liked ? 1 : 0)),
+                                tint: liked ? theme.status.danger.color(for: scheme) : fg, id: "douyin.like", name: "点赞",
+                                scale: l.glyph, number: l.number, blocksTap: { boost.blocksTap }, action: likeWithHUD)
+            DYConceptRailButton(icon: "ellipsis.bubble.fill", text: DYFormat.count(item.stats.comment), tint: fg,
+                                id: "douyin.comments", name: "评论", scale: l.glyph, number: l.number,
+                                blocksTap: { boost.blocksTap }, action: onComments)
+            DYConceptRailButton(icon: "star.fill", text: DYFormat.count(item.stats.collect + (collected ? 1 : 0)),
+                                tint: collected ? theme.status.warning.color(for: scheme) : fg, id: "douyin.collect", name: "收藏",
+                                scale: l.glyph, number: l.number, blocksTap: { boost.blocksTap }, action: collectWithHUD)
+            // 分享键就是转发：从这里弹出漫画对话框（朋友 / 复制链接 / 下载 / 其他分享）
+            DYConceptRailButton(icon: "arrowshape.turn.up.right.fill", text: DYFormat.count(item.stats.share), tint: fg,
+                                id: "douyin.share", name: "转发", scale: l.glyph, number: l.number,
+                                blocksTap: { boost.blocksTap }) {
+                DYLiveModel.log("DDFORWARD share tap open=\(showForwardBubble)")
+                DYForwardBubblePresentation.set($showForwardBubble, !showForwardBubble)
+            }
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { shareAnchor = $0 }
+        }
+        .padding(.vertical, DYConceptRailLayout.verticalPadding)
+        .frame(width: DYConceptMetrics.width)
+        .ddConceptRailBackground()
+        .frame(width: DYRailCapsule.columnWidth)
+        .modifier(DYHoldBoostArea(control: item.images.isEmpty ? boost : nil))
+        .opacity(chromeHidden ? 0 : 1)
+        .allowsHitTesting(!chromeHidden)
+        .accessibilityHidden(chromeHidden)
+        .frame(width: DYRailCapsule.columnWidth)
+        .themeShadow(.mediaLabel)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("douyin.video.actions")
     }
 
     private func railSlots(_ fg: Color) -> [DYRailSlot] {
@@ -4598,13 +5329,13 @@ struct DYUpstreamVideoPage: View {
 
     /// 「更多」：转发 / 不感兴趣 / 下载 → 铺满宽度 / 倍速 / 静音 / 听书 / 自动连播 → 发弹幕 → 设置。
     @ViewBuilder
-    private func moreMenu(_ fg: Color) -> some View {
+    private func moreMenu(_ fg: Color, share: Bool = false) -> some View {
         Menu {
             ControlGroup {
                 if offlinePlayback?.onlineActionsAllowed == false {
                     Button("复制链接", systemImage: "link") {
                         DYCopyVideoLink.copy(item)
-                        onToast?("链接已复制")
+                        DYActionHUD.show("链接已复制", icon: "link")
                     }
                 } else {
                     DYForwardMenu(item: item, bridge: bridge, foreground: fg)
@@ -4624,7 +5355,7 @@ struct DYUpstreamVideoPage: View {
             // 表层：铺满宽度 / 倍速 / 静音 / 听书 / 自动连播。其余全局偏好都在设置页，不重复。
             Section {
                 if item.images.isEmpty, DYVideoFit.showsLabeledControl(on: .upstreamMore) {
-                    Toggle(isOn: $autoFit) {
+                    Toggle(isOn: DYActionHUD.announcing($autoFit, DYVideoFit.title)) {
                         Label(DYVideoFit.title, systemImage: "arrow.up.left.and.arrow.down.right")
                     }
                     .accessibilityIdentifier(DYVideoFit.moreIdentifier)
@@ -4639,12 +5370,13 @@ struct DYUpstreamVideoPage: View {
                     Label("倍速 · \(playbackRate == playbackRate.rounded() ? String(format: "%.0f", playbackRate) : String(format: "%g", playbackRate))×", systemImage: "speedometer")
                 }
                 .accessibilityIdentifier("douyin.quick.speed")
-                Toggle(isOn: $muted) { Label("静音", systemImage: "speaker.slash") }
+                Toggle(isOn: DYActionHUD.announcing($muted, "静音")) { Label("静音", systemImage: "speaker.slash") }
                     .accessibilityIdentifier("douyin.quick.muted")
-                Toggle(isOn: $bgPlay) { Label("听书模式（后台播放）", systemImage: "headphones") }
+                Toggle(isOn: DYActionHUD.announcing($bgPlay, "听书")) { Label("听书模式（后台播放）", systemImage: "headphones") }
                     .accessibilityIdentifier("douyin.quick.bgplay")
-                Toggle(isOn: $autoNext) { Label("自动连播", systemImage: "play.square.stack") }
+                Toggle(isOn: DYActionHUD.announcing($autoNext, "连播")) { Label("自动连播", systemImage: "play.square.stack") }
                     .accessibilityIdentifier("douyin.quick.autonext")
+                DYOrientationLockMenu()
             }
             if bridge != nil {
                 Button("稍后再看", systemImage: "clock") { addWatchLater() }
@@ -4666,7 +5398,13 @@ struct DYUpstreamVideoPage: View {
             }
             moreExtras
         } label: {
-            DYRailMoreLabel(tint: fg)
+            if share {
+                DYConceptRailLabel(icon: "arrowshape.turn.up.right.fill", text: DYFormat.count(item.stats.share), tint: fg,
+                                   scale: conceptRailLayout.glyph, number: conceptRailLayout.number)
+                    .accessibilityLabel("分享")
+            } else {
+                DYRailMoreLabel(tint: fg)
+            }
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
@@ -4680,12 +5418,14 @@ struct DYUpstreamVideoPage: View {
 @available(iOS 27.1, *)
 struct DYClassicVideoPage: View {
     @Environment(\.dyOfflineVideoPlayback) private var offlinePlayback
+    @Environment(\.dyOpenSettings) private var openSettings
     private var usesOfflineFile: Bool { offlinePlayback?.inLibrary == true }
     @Environment(\.duoCleanScreen) private var cleanScreen
     @Environment(\.duoSystemBars) private var systemBars
     @Environment(\.toolbarVerticalEdge) private var verticalBarEdge
     @Environment(\.dyClassicBottomBar) private var bottomBar
     @Environment(\.duoInlineVideoNavigation) private var inlineNavigation
+    @Environment(\.dyConceptChrome) private var conceptChrome
     @Environment(\.dyStacksLandscapeComments) private var stacksLandscapeComments
     @Environment(\.dyHingeClosed) private var hingeClosed
     @Environment(\.displayScale) private var displayScale
@@ -4803,6 +5543,16 @@ struct DYClassicVideoPage: View {
         self.onChannelDragEnd = onChannelDragEnd
     }
 
+    /// 概念 / 概念简洁按钮列：点赞、收藏点完给一句提示（按点之前的状态说结果）
+    private func likeWithHUD() {
+        DYActionHUD.show(liked ? "已取消点赞" : "已点赞", icon: liked ? "heart.slash" : "heart.fill")
+        onLike()
+    }
+    private func collectWithHUD() {
+        DYActionHUD.show(collected ? "已取消收藏" : "已收藏", icon: collected ? "star.slash" : "star.fill")
+        onCollect()
+    }
+
     var body: some View {
         let fg = theme.media.onMedia.color(for: scheme)
         ZStack(alignment: .bottomLeading) {
@@ -4814,40 +5564,43 @@ struct DYClassicVideoPage: View {
                 // 长视频：整条缓存好了本地播，没缓存好就走重定向地址流播（1–2 秒起播）。
                 let url = usesOfflineFile ? source : (DYVideoCache.localURL(item.id) ?? source)
                 // 复用播放器：左右切换作者/关注、双击点赞、分区长按、竖滑切视频、底部拖动进度及 VLC 兜底
-                PlayerPage.external(id: item.id, title: item.desc, url: url, durationSec: item.duration,
-                                    isActive: isCurrent, topInset: insets.top, bottomInset: mediaBottomInset + (bottomBar > 0 ? 14 : 0),
-                                    resumePosition: resume, compactChrome: true,
-                                    preparedPlayer: usesOfflineFile ? nil : { preloader.take(item.id) },
-                                    returnPlayer: usesOfflineFile ? nil : { preloader.giveBack(item.id, $0) },
-                                    onEnded: autoNext ? onEnded : nil,
-                                    onDoubleTap: {
-                                        onDoubleTap()
-                                        heart = true
-                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { heart = false }
-                                    },
-                                    onSavePosition: onSavePosition, onClose: {}, fillWidth: autoFit,
-                                    onFillWidthChange: { autoFit = $0 },
-                                    danmaku: danmakuOn ? dm.items : [],
-                                    altURL: usesOfflineFile ? nil : source,
-                                    quality: item.q,
-                                    fastURL: usesOfflineFile ? nil : item.playFast.flatMap(URL.init(string:)),
-                                    posterURL: usesOfflineFile ? nil : item.cover.flatMap(URL.init(string:)),
-                                    videoAspect: item.videoAspect,
-                                    headEndSeconds: nil,
-                                    continuationURL: nil,
-                                    onSwipeLeft: onChannelDrag == nil && !cleanScreen ? { (onNavigateLeft ?? onAuthor)() } : nil,
-                                    onSwipeRight: onChannelDrag == nil && !cleanScreen ? { onShowFollowing?() } : nil,
-                                    onContextMenu: { if !cleanScreen { showOptions = true } },
-                                    boost: boost,
-                                    onHorizontalDrag: cleanScreen ? nil : onChannelDrag,
-                                    onHorizontalDragEnd: cleanScreen ? nil : onChannelDragEnd)
-                    .environment(\.duoContentInsets, contentInsets)
-                    .environment(\.dyUsesClassicVideoLayout, true)
+                DYDanmakuFed(feed: dm.feed, enabled: danmakuOn) { danmaku in
+                    PlayerPage.external(id: item.id, title: item.desc, url: url, durationSec: item.duration,
+                                        isActive: isCurrent, topInset: insets.top, bottomInset: mediaBottomInset + (bottomBar > 0 ? 14 : 0),
+                                        resumePosition: resume, compactChrome: true,
+                                        preparedPlayer: usesOfflineFile ? nil : { preloader.take(item.id) },
+                                        returnPlayer: usesOfflineFile ? nil : { preloader.giveBack(item.id, $0) },
+                                        onEnded: autoNext ? onEnded : nil,
+                                        onDoubleTap: {
+                                            onDoubleTap()
+                                            heart = true
+                                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { heart = false }
+                                        },
+                                        onSavePosition: onSavePosition, onClose: {}, fillWidth: autoFit,
+                                        onFillWidthChange: { autoFit = $0 },
+                                        danmaku: danmaku,
+                                        altURL: usesOfflineFile ? nil : source,
+                                        quality: item.q,
+                                        fastURL: usesOfflineFile ? nil : item.playFast.flatMap(URL.init(string:)),
+                                        posterURL: usesOfflineFile ? nil : item.cover.flatMap(URL.init(string:)),
+                                        videoAspect: item.videoAspect,
+                                        headEndSeconds: nil,
+                                        continuationURL: nil,
+                                        onSwipeLeft: onChannelDrag == nil && !cleanScreen ? { (onNavigateLeft ?? onAuthor)() } : nil,
+                                        onSwipeRight: onChannelDrag == nil && !cleanScreen ? { onShowFollowing?() } : nil,
+                                        onContextMenu: { if !cleanScreen { showOptions = true } },
+                                        boost: boost,
+                                        onHorizontalDrag: cleanScreen ? nil : onChannelDrag,
+                                        onHorizontalDragEnd: cleanScreen ? nil : onChannelDragEnd)
+                        .environment(\.duoContentInsets, contentInsets)
+                        .environment(\.dyUsesClassicVideoLayout, true)
+                }
             } else if usesOfflineFile {
                 ContentUnavailableView("这个离线视频已移除", systemImage: "airplane")
             } else {
                 // 图集也要有背景音乐（原来只翻图、没声音）
                 DYImageGallery(images: item.images,
+                               liveVideos: item.liveVideos ?? [],
                                musicURL: item.musicURL.flatMap(URL.init(string:)),
                                isActive: isCurrent,
                                muted: DYGalleryAudio.globalMuted,
@@ -4873,14 +5626,31 @@ struct DYClassicVideoPage: View {
                 info(fg)
                     .frame(maxWidth: bottomBar > 0 ? 560 : .infinity, alignment: .leading)
                     .padding(.trailing, bottomBar > 0 ? railWidth + chromeSidePadding * 2 : 0)
+                    .padding(.trailing, conceptChrome ? max(0, DYConceptMetrics.trailingReserve - contentInsets.trailing) : 0)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, chromeSidePadding)
                     .padding(contentInsets)
-                    .padding(.bottom, DYDuoMetrics.mediaBottomPadding(mediaBottomInset) + (item.images.isEmpty ? 16 * ui : 16) + (bottomBar > 0 ? 14 : 0))
+                    .padding(.bottom, DYDuoMetrics.mediaBottomPadding(mediaBottomInset) + (item.images.isEmpty ? 16 * ui : 16) + (bottomBar > 0 ? 64 : 0))
             }
         }
         .overlay(alignment: .trailing) {
-            if !cleanScreen && !inlineCommentVisible && !inlineNavigation && (!systemBars || verticalBarEdge == nil || bottomBar > 0) {
+            if conceptChrome {
+                if !cleanScreen && !inlineCommentVisible && !inlineNavigation {
+                    GeometryReader { viewport in
+                        let frame = viewport.frame(in: .global)
+                        let window = videoWindow?.bounds ?? frame
+                        // 贴屏幕右缘，列中心对齐屏幕中心，坐在右下角导航胶囊上方（按窗口算，页面本身可能没到屏幕边）。
+                        // 外屏横放等矮屏：按可用高度自动收行距、缩图标和头像，整列塞进导航胶囊上方。
+                        let layout = DYConceptRailLayout.forScreen(height: window.height)
+                        conceptRail(fg, layout: layout)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                            .padding(.trailing, max(0, DYConceptMetrics.edge + frame.maxX - window.maxX))
+                            .padding(.bottom, max(0, DYConceptMetrics.centeredRailBottom(screenHeight: window.height, railHeight: layout.height)
+                                                  + frame.maxY - window.maxY))
+                            .animation(.easeOut(duration: 0.2), value: layout)
+                    }
+                }
+            } else if !cleanScreen && !inlineCommentVisible && !inlineNavigation && bottomBar == 0 && (!systemBars || verticalBarEdge == nil) {
                 let rail = actionCapsule(fg)
                     .modifier(DYRailReservedNudge())
                     .padding(.trailing, actionRailTrailingPadding)
@@ -4899,9 +5669,15 @@ struct DYClassicVideoPage: View {
             }
         }
         .preference(key: DYActiveVideoActionsKey.self,
-                    value: systemBars && isCurrent && !inlineNavigation ? toolbarActions(fg) : nil)
+                    value: systemBars && isCurrent && !inlineNavigation && bottomBar == 0 ? toolbarActions(fg) : nil)
         .preference(key: DYTouchpadActionsKey.self,
                     value: isCurrent && !inlineNavigation ? DYTouchpadActions(id: item.id, view: AnyView(actions(fg).padding(.vertical, 8).ddMediaGlassCapsule())) : nil)
+        .overlay(alignment: .bottom) {
+            if bottomBar > 0 && !conceptChrome && !cleanScreen && !inlineCommentVisible && !inlineNavigation && isCurrent {
+                bottomInteractionRow(fg)
+                    .padding(.bottom, 10)
+            }
+        }
         .overlay(alignment: .bottom) {
             if dm.showInput { DYDanmakuBar(model: dm, focused: $danmakuFocused, onSend: sendDanmaku).padding(.bottom, max(insets.bottom, 0) + 4) }
         }
@@ -4914,7 +5690,11 @@ struct DYClassicVideoPage: View {
             DYVideoOptionsPanel(onDislike: onDislike, onSendDanmaku: bridge == nil ? nil : {
                 dm.showInput = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { danmakuFocused = true }
-            }, onWatchLater: bridge == nil ? nil : { addWatchLater() })
+            }, onWatchLater: bridge == nil ? nil : { addWatchLater() },
+            onSettings: usesOfflineFile || openSettings == nil ? nil : {
+                // 先让视频设置面板收起，再打开设置页（与发弹幕同样错开时机）
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { openSettings?() }
+            })
         }
         .onAppear { if isCurrent { publishVisible() } }
         .onChange(of: isCurrent) { _, active in if active { publishVisible() } }
@@ -5019,6 +5799,40 @@ struct DYClassicVideoPage: View {
         } catch { onToast?("关注失败：" + error.localizedDescription) }
     }
 
+    /// 截图布局：底部横排 点赞 / 收藏 / 分享 / 评论（图标+数字并排，居中）
+    private func bottomInteractionRow(_ fg: Color) -> some View {
+        HStack(spacing: 34) {
+            bottomItem(liked ? "heart.fill" : "heart", DYFormat.count(item.stats.digg + (liked ? 1 : 0)),
+                       tint: liked ? theme.status.danger.color(for: scheme) : fg, "douyin.like", onLike)
+            bottomItem(collected ? "star.fill" : "star", DYFormat.count(item.stats.collect + (collected ? 1 : 0)),
+                       tint: collected ? theme.status.warning.color(for: scheme) : fg, "douyin.collect", onCollect)
+            bottomItem("arrowshape.turn.up.right.fill", DYFormat.count(item.stats.share), tint: fg, "douyin.share") { showShare = true }
+            bottomItem("ellipsis.bubble.fill", DYFormat.count(item.stats.comment), tint: fg, "douyin.comments", onComments)
+        }
+        .foregroundStyle(fg)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("douyin.video.actions")
+    }
+
+    private func bottomItem(_ icon: String, _ text: String, tint: Color, _ id: String, _ act: @escaping () -> Void) -> some View {
+        Button(action: { if !boost.blocksTap { act() } }) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 26, weight: .regular, design: .rounded))
+                    .foregroundStyle(tint)
+                Text(text).font(.system(size: 17, weight: .semibold)).monospacedDigit()
+                    .foregroundStyle(fgText)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+            }
+            .contentShape(Rectangle())
+            .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
+    }
+
+    private var fgText: Color { theme.media.onMedia.color(for: scheme) }
+
     private func actionCapsule(_ foreground: Color) -> some View {
         actions(foreground)
             .padding(.vertical, 8)
@@ -5071,6 +5885,75 @@ struct DYClassicVideoPage: View {
         .foregroundStyle(fg)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("douyin.video.actions")
+    }
+
+    /// 概念模式按钮列：博主头像 + 实心图标（无底板），列中心对齐屏幕中心。尺寸由 layout 给（矮屏自动收）。
+    private func conceptRail(_ fg: Color, layout l: DYConceptRailLayout) -> some View {
+        VStack(spacing: l.spacing) {
+            conceptAvatar(l)
+                .padding(.bottom, l.avatarGap)   // 关注加号压在头像下沿，给它留位
+            conceptRailItem("heart.fill", DYFormat.count(item.stats.digg + (liked ? 1 : 0)),
+                            tint: liked ? theme.status.danger.color(for: scheme) : fg, "douyin.like", "点赞", l, likeWithHUD)
+            conceptRailItem("ellipsis.bubble.fill", DYFormat.count(item.stats.comment), tint: fg, "douyin.comments", "评论", l, onComments)
+            conceptRailItem("star.fill", DYFormat.count(item.stats.collect + (collected ? 1 : 0)),
+                            tint: collected ? theme.status.warning.color(for: scheme) : fg, "douyin.collect", "收藏", l, collectWithHUD)
+            conceptRailItem("arrowshape.turn.up.right.fill", DYFormat.count(item.stats.share), tint: fg, "douyin.share", "分享", l) { showShare = true }
+        }
+        .foregroundStyle(fg)
+        .padding(.vertical, DYConceptRailLayout.verticalPadding)
+        // 不要玻璃底，只留头像和图标；阴影压轮廓，亮画面上也看得清
+        .frame(width: DYConceptMetrics.width)
+        .themeShadow(.mediaLabel)
+        .modifier(DYHoldBoostArea(control: item.images.isEmpty ? boost : nil))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("douyin.video.actions")
+    }
+
+    private func conceptRailItem(_ icon: String, _ text: String, tint: Color, _ id: String, _ name: String,
+                                 _ l: DYConceptRailLayout, _ act: @escaping () -> Void) -> some View {
+        let k = l.glyph
+        return Button(action: { if !boost.blocksTap { act() } }) {
+            VStack(spacing: 1) {
+                Image(systemName: icon)
+                    .font(.system(size: theme.media.actionGlyphSize * k, weight: .regular, design: .rounded))
+                    .foregroundStyle(tint)
+                    .frame(width: 34 * k, height: 34 * k)
+                Text(text).font(.system(size: l.number, weight: .medium)).monospacedDigit()
+                    .foregroundStyle(theme.media.onMediaSecondary.color(for: scheme))
+                    .lineLimit(1).minimumScaleFactor(0.7)
+            }
+            .frame(width: DYRailCapsule.width, height: l.rowHeight, alignment: .top)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(name + "，" + text)
+        .accessibilityIdentifier(id)
+    }
+
+    /// 概念模式头像：按钮列顶端，和胶囊同宽居中；关注加号压在下沿正中。
+    private func conceptAvatar(_ l: DYConceptRailLayout) -> some View {
+        let d = l.avatar
+        return Button(action: guardedAuthor) {
+            Group {
+                if let authorImage {
+                    // authorImage 是 36pt 画布里画好的 34pt 圆（带 1pt 白边），按画布缩放后圆正好贴住 d
+                    Image(uiImage: authorImage).resizable().scaledToFit()
+                        .frame(width: d * 36 / 34, height: d * 36 / 34)
+                } else {
+                    Image(systemName: "person.crop.circle.fill").resizable().scaledToFit()
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+            }
+            .frame(width: d, height: d)
+            .clipShape(Circle())
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("作者，" + item.author.name)
+        .accessibilityIdentifier("douyin.author.avatar")
+        .overlay(alignment: .bottom) {
+            if let followBadge { followBadge.offset(y: 12 * l.avatar / DYConceptMetrics.avatarDiameter) }
+        }
     }
 
     /// 长按加速后松手不进作者页。
@@ -5259,9 +6142,8 @@ struct DYCommentPanel: View {
     @State private var imageLoading = false
     @State private var digged: Set<String> = []
     @State private var diggShown: [String: Int] = [:]
-    @State private var relatedWords: [String] = []
-    @State private var relatedQuery: DYRelatedQuery?
     @Environment(\.dyOpenSearch) private var openSearch
+    @Environment(\.dyOpenCommentAuthor) private var openCommentAuthor
     @State private var listAtTop = true
     @State private var bottomSafeArea = DYDuoMetrics.windowBottomInset
     /// 评论区位置记忆：当前屏幕最上面那条一级评论（关掉再开时滚回这里）
@@ -5325,26 +6207,6 @@ struct DYCommentPanel: View {
         }
     }
 
-    private var relatedSearch: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 12) {
-                Text("相关搜索").font(.caption).foregroundStyle(.themeTextSecondary)
-                ForEach(relatedWords, id: \.self) { word in
-                    Button { searchRelated(word) } label: {
-                        Label(word, systemImage: "magnifyingglass")
-                            .font(.footnote).lineLimit(1)
-                            .foregroundStyle(theme.accent.color(for: scheme))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-        .fixedSize(horizontal: false, vertical: true)
-        .scrollIndicators(.hidden)
-        .clipped()
-        .accessibilityIdentifier("douyin.comments.relatedSearch")
-    }
-
     private var commentHeading: some View {
         VStack(spacing: 0) {
             Group {
@@ -5373,12 +6235,6 @@ struct DYCommentPanel: View {
             }
             .padding(.horizontal, 16)
             .padding(.trailing, showsCaption ? trailingInset : headerTrailingInset)
-            if !relatedWords.isEmpty {
-                relatedSearch
-                    .padding(.horizontal, 16)
-                    .padding(.trailing, trailingInset)
-                    .padding(.bottom, showsCaption ? 0 : 4)
-            }
             if !showsCaption { Divider() }
         }
         .foregroundStyle(.themeTextPrimary)
@@ -5454,25 +6310,6 @@ struct DYCommentPanel: View {
                 withAnimation(.snappy) { proxy.scrollTo(h, anchor: .center) }
             }
             }
-            if !relatedWords.isEmpty {
-                Divider()
-                ScrollView(.horizontal) {
-                    HStack(spacing: 12) {
-                        Text("相关搜索").font(.caption).foregroundStyle(.themeTextSecondary)
-                        ForEach(relatedWords, id: \.self) { word in
-                            Button { searchRelated(word) } label: {
-                                Label(word, systemImage: "magnifyingglass")
-                                    .font(.footnote).lineLimit(1)
-                                    .foregroundStyle(theme.accent.color(for: scheme))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 16).padding(.vertical, 10)
-                }
-                .scrollIndicators(.hidden)
-                .accessibilityIdentifier("douyin.comments.relatedSearch")
-            }
             Divider()
             inputBar
         }
@@ -5483,10 +6320,6 @@ struct DYCommentPanel: View {
             if fillsPane { Color.ddBackground } else { GlassBackground() }
         }
         .modifier(DYRailReservedNudge(disabled: fillsPane))
-        .task(id: aweme.id) { relatedWords = await bridge.relatedSearch(for: aweme) }
-        .fullScreenCover(item: $relatedQuery) { query in
-            DYRelatedSearchScreen(bridge: bridge, word: query.word)
-        }
         .onDisappear { saveCommentPosition() }
         .onReceive(bridge.$signReady) { ok in signDone(ok) }
     }
@@ -5501,10 +6334,6 @@ struct DYCommentPanel: View {
             .onGeometryChange(for: CGFloat.self) { geo in
                 DYDuoMetrics.bottomSafeAreaOverlap(in: geo)
             } action: { bottomSafeArea = $0 }
-            .task(id: aweme.id) { relatedWords = await bridge.relatedSearch(for: aweme) }
-            .fullScreenCover(item: $relatedQuery) { query in
-                DYRelatedSearchScreen(bridge: bridge, word: query.word)
-            }
             .onDisappear { saveCommentPosition() }
             .onReceive(bridge.$signReady) { ok in signDone(ok) }
     }
@@ -5638,13 +6467,6 @@ struct DYCommentPanel: View {
         }
     }
 
-    private func searchRelated(_ word: String) {
-        guard let openSearch else { relatedQuery = DYRelatedQuery(word: word); return }
-        onClose?()
-        // Let a compact comment sheet dismiss before the video host presents search.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { openSearch(word) }
-    }
-
     private var inputBar: some View {
         VStack(alignment: .leading, spacing: 6) {
             if showAt { atPanel }
@@ -5723,6 +6545,7 @@ struct DYCommentPanel: View {
                 TextField(replyTo == nil ? "说点什么…" : "回复 \(replyTo!.name)", text: $draft, axis: .vertical)
                     .lineLimit(1...4)
                     .focused($inputFocused)
+                    .onChange(of: inputFocused) { _, on in if on { DYCommentTiming.composeBegan() } }
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .frame(minHeight: usesClassicComments ? 44 : nil)
                     .background(Capsule().fill(Color.primary.opacity(0.08)))
@@ -6129,13 +6952,64 @@ struct DYCommentPanel: View {
         }
     }
 
+    /// 楼中楼回复的是哪位：先在已加载的回复里按被回复评论的 cid 找，找不到再用接口给的昵称。
+    /// 直接回一级评论（没有 reply_to_reply_id）不标，上下文本来就是那条一级评论。
+    private func replyTargetName(_ c: DYComment) -> String? {
+        if c.replyTo != nil, let t = pending[c.id]?.replyTarget, !t.name.isEmpty { return t.name }
+        guard let to = c.replyTo, !to.isEmpty, to != c.parent else { return nil }
+        var pool = c.parent.flatMap { replies[$0] } ?? []
+        if pool.isEmpty { pool = replies.values.flatMap { $0 } }
+        if let hit = pool.first(where: { $0.id == to }), !hit.name.isEmpty { return hit.name }
+        if let n = c.replyToName, !n.isEmpty { return n }
+        return nil
+    }
+
+    /// 头像 / 昵称可点进作者主页。没有 sec_uid（匿名、已注销）或是本地待发送的评论时原样显示，点击仍落到整行的回复。
+    @ViewBuilder
+    private func authorLink<Label: View>(_ c: DYComment, @ViewBuilder label: () -> Label) -> some View {
+        if let open = openCommentAuthor, let sec = c.sec, !sec.isEmpty, !DYPendingSend.isLocal(c.id) {
+            Button {
+                open(DYAweme.Author(name: c.name, avatar: c.avatar, secUid: sec, uid: c.uid))
+            } label: { label() }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("douyin.comment.author")
+        } else {
+            label()
+        }
+    }
+
+    /// 这条评论是视频作者本人发的（一级评论和楼中楼都用同一判断）。
+    private func isVideoAuthor(_ c: DYComment) -> Bool {
+        guard !DYPendingSend.isLocal(c.id) else { return false }
+        if let s = c.sec, !s.isEmpty, let a = aweme.author.secUid, !a.isEmpty { return s == a }
+        if let u = c.uid, !u.isEmpty, let a = aweme.author.uid, !a.isEmpty { return u == a }
+        return false
+    }
+
     private func rowBody(_ c: DYComment) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            CachedAsyncImage(url: c.avatar.flatMap(URL.init(string:))) { img in img.resizable().scaledToFill() }
-                placeholder: { Color.primary.opacity(0.08) }
-                .frame(width: 32, height: 32).clipShape(Circle())
+            authorLink(c) {
+                CachedAsyncImage(url: c.avatar.flatMap(URL.init(string:))) { img in img.resizable().scaledToFill() }
+                    placeholder: { Color.primary.opacity(0.08) }
+                    .frame(width: 32, height: 32).clipShape(Circle())
+            }
             VStack(alignment: .leading, spacing: 4) {
-                Text(c.name).font(.caption.weight(.semibold)).foregroundStyle(.themeTextSecondary)
+                HStack(spacing: 4) {
+                    authorLink(c) { Text(c.name).font(.caption.weight(.semibold)).lineLimit(1) }
+                    if isVideoAuthor(c) {
+                        Text("作者").font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Capsule().fill(theme.status.danger.color(for: scheme)))
+                            .accessibilityIdentifier("douyin.comment.authorBadge")
+                    }
+                    if let to = replyTargetName(c) {
+                        Image(systemName: "arrowtriangle.right.fill").font(.system(size: 7))
+                        Text(to).font(.caption.weight(.semibold)).lineLimit(1)
+                            .accessibilityIdentifier("douyin.comment.replyto")
+                    }
+                }
+                .foregroundStyle(.themeTextSecondary)
                 if !c.text.isEmpty {
                     DYEmojiStore.shared.rich(translated[c.id] ?? c.text).font(.subheadline).foregroundStyle(.themeTextPrimary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -6361,7 +7235,7 @@ struct DYCommentMedia: View {
     var body: some View {
         // 评论图片也走原生看大图（照片 App 同款：缩放 / 双击 / 下滑关闭）
         content.dyPhotoViewer(Binding(
-            get: { viewer.map { t in DYPhotoViewerTarget(urls: t.images.compactMap { URL(string: $0.full) }, start: t.start) } },
+            get: { viewer.map { t in DYPhotoViewerTarget(urls: t.images.compactMap { URL(string: $0.full) }, start: t.start, tapToClose: true) } },
             set: { if $0 == nil { viewer = nil } }))
     }
 
@@ -6655,20 +7529,19 @@ extension DYFeedModel {
         // 启动不再恢复上次会话的条目：抖音播放地址带签名，过一段时间就 403，
         // 拿旧条目起播会一直等到超时（实测有条等了 56.93 秒）。
         // 启动先用「已缓存、还没看过」的本地视频秒开，随后由 loadMore 拉新推荐。
-        if items.isEmpty {
-            let cached = DYVideoCache.pendingSnapshot()
-            if !cached.isEmpty {
-                seedPool(cached)
-                // 先按竖横比例排；比例凑不齐也照原顺序补满——推荐还没拉回来之前，只有这些本地缓存的能播。
-                // 以前凑不齐就停（真机日志：本地有 4 条却只排进 1 条），上滑没有下一条可去，像卡住。
-                let strict = fill(6)
-                if strict < 6 { fill(6 - strict, relaxed: true) }
-                markAccountState(cached)
-                result = (items.first?.id, [:])
-                DYLiveModel.log("DDCACHE 启动从缓存起播 n=\(items.count)/\(cached.count)")
-            }
+        // 冷启动只读一次缓存目录：原来下面又读一遍，启动主线程上白做一次文件扫描。
+        let cached = DYVideoCache.pendingSnapshot()
+        if items.isEmpty, !cached.isEmpty {
+            seedPool(cached)
+            // 先按竖横比例排；比例凑不齐也照原顺序补满——推荐还没拉回来之前，只有这些本地缓存的能播。
+            // 以前凑不齐就停（真机日志：本地有 4 条却只排进 1 条），上滑没有下一条可去，像卡住。
+            let strict = fill(6)
+            if strict < 6 { fill(6 - strict, relaxed: true) }
+            markAccountState(cached)
+            result = (items.first?.id, [:])
+            DYLiveModel.log("DDCACHE 启动从缓存起播 n=\(items.count)/\(cached.count)")
         }
-        seedPool(DYVideoCache.pendingSnapshot())
+        seedPool(cached)
         return result
     }
 
