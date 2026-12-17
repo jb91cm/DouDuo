@@ -1,6 +1,6 @@
 import XCTest
 
-/// DouDuo 核心流程：推荐流加载 → 视频在走 → 上滑切下一条 → 左滑作者/右滑关注 → 点作者进主页 → 能返回原生页
+/// 抖多核心流程：推荐流加载 → 视频在走 → 上滑切下一条 → 左滑作者/右滑关注 → 点作者进主页 → 能返回原生页
 final class DouDuoUITests: XCTestCase {
     func testShortVideoAutoPiPSettingPersists() throws {
         continueAfterFailure = false
@@ -3163,6 +3163,8 @@ final class DouDuoUITests: XCTestCase {
             XCTAssertTrue(app.switches["douyin.danmaku.enabled"].waitForExistence(timeout: 5))
         }
         openSettings()
+        // 弹幕细项默认折叠，先展开
+        if !app.buttons["douyin.danmaku.density"].exists { app.buttons["settings.danmaku.expand"].tap() }
         for title in ["稀疏", "密集", "标准"] {
             app.buttons["douyin.danmaku.density"].tap()
             let option = app.buttons[title]
@@ -4796,7 +4798,7 @@ final class DouDuoUITests: XCTestCase {
     }
 
 
-    /// 只读采样手机上已安装的正式抖音 UI；默认跳过，不能用 DouDuo 页面冒充原版。
+    /// 只读采样手机上已安装的正式抖音 UI；默认跳过，不能用抖多页面冒充原版。
     func testOriginalLiveReference() throws {
         guard ProcessInfo.processInfo.environment["DOUDUO_ORIGINAL_REF"] == "1" else {
             throw XCTSkip("仅在连接已安装正式抖音的真机时手动启用")
