@@ -9,8 +9,17 @@ enum DYStreamPlan {
     static let reviveAfterBackground: TimeInterval = 2
 
     /// 当前播放的条：比播放位置多下几秒（流量 / 不卡 的平衡点）
-    static let lookaheadWiFi: Double = 30
-    static let lookaheadCellular: Double = 18
+    /// 刷视频大多看几秒就划走，多下的基本白下：压到 20 / 15 秒，省流量也少让 Wi-Fi 满速收包发热
+    static let lookaheadWiFi: Double = 20
+    static let lookaheadCellular: Double = 15
+    /// 长视频（3 分钟以上）码率高、下一段 moov 也大，前瞻比短视频多留 5 秒，
+    /// 播放到后半段会等数据。只在长视频上放宽，短视频仍用原值，不多吃流量。
+    static let lookaheadLongWiFi: Double = 25
+    static let lookaheadLongCellular: Double = 20
+    static func lookahead(duration: Double, cellular: Bool) -> Double {
+        guard duration > 180 else { return cellular ? lookaheadCellular : lookaheadWiFi }
+        return cellular ? lookaheadLongCellular : lookaheadLongWiFi
+    }
     /// 预加载（还没划到）的条只要开头几秒：划过去能秒开，没划到就不浪费
     static let headSecondsWiFi: Double = 6
     static let headSecondsCellular: Double = 4
@@ -31,6 +40,17 @@ enum DYStreamPlan {
     /// 起码的头部数据（防止码率估算偏小时连首帧都不够）
 
     static let minimumHeadBytes: Int64 = 384 * 1024
+
+    /// 当前条缓冲低于这么多秒时，非当前条的新下载先等一等，带宽先给正在看的
+    static let preloadYieldBelow: Double = 8
+    /// 让路最多等这么久，之后照常下（暂停 / 播放器不报缓冲时也不会把预热一直卡住）
+    static let preloadYieldMax: Double = 6
+
+    /// 非当前条要不要给当前条让路：当前条已整条在本地、或还没报过缓冲（刚划到）都不让
+    static func preloadShouldYield(currentBuffered: Double?, currentComplete: Bool) -> Bool {
+        guard !currentComplete, let b = currentBuffered, b.isFinite else { return false }
+        return b < preloadYieldBelow
+    }
 
     // MARK: 区间
 
@@ -91,7 +111,7 @@ enum DYStreamPlan {
     /// 播放位置驱动的上限：当前条 = 位置 + 前瞻；非当前条 = 开头 head 秒
     static func horizon(shape: Shape, playhead: Double?, current: Bool, cellular: Bool) -> Int64 {
         let head = cellular ? headSecondsCellular : headSecondsWiFi
-        let ahead = cellular ? lookaheadCellular : lookaheadWiFi
+        let ahead = Self.lookahead(duration: shape.duration, cellular: cellular)
         let seconds = current ? max(head, (playhead ?? 0) + ahead) : head
         let byTime = shape.offset(at: seconds)
         return min(shape.total, max(byTime, shape.mediaStart + max(minimumHeadBytes, minimumMediaBytes)))
@@ -104,10 +124,21 @@ enum DYStreamPlan {
 
     static func topUp(base: Int64, fedEnd: Int64?, buffered: Double?, shape: Shape, cellular: Bool) -> Int64 {
         guard let fedEnd, let buffered, buffered.isFinite else { return base }
-        let short = (cellular ? lookaheadCellular : lookaheadWiFi) - max(0, buffered)
+        let short = Self.lookahead(duration: shape.duration, cellular: cellular) - max(0, buffered)
         guard short > 0 else { return base }
-        let extra = fedEnd + Int64(shape.bytesPerSecond * short * 1.5)
+        let extra = fedEnd + Int64(shape.bytesPerSecond * short * 1.2)
         return min(shape.total, max(base, extra))
+    }
+
+    /// 播放器自己的缓冲还剩不到这么多秒，才在前瞻之外按需放开一小段
+    static let onDemandLowWater: Double = 8
+
+    /// 当前条的播放器要的数据超出前瞻：只在它真快没得播（停住等数据 / 缓冲不到 8 秒）时放开一小段。
+    /// 缓冲充足时让它等播放推进，下载量跟着播放速度走，不会几秒内把整条长视频下完。
+    static func allowsOnDemandStep(starving: Bool, buffered: Double?) -> Bool {
+        if starving { return true }
+        guard let buffered, buffered.isFinite else { return true }
+        return buffered < onDemandLowWater
     }
 
     /// 跳着读（拖进度 / 尾部 moov）给的临时窗口
@@ -117,9 +148,13 @@ enum DYStreamPlan {
     }
 
     /// 某个字节位置能不能下：在播放上限内，或者落在某个跳读窗口里
+    /// 跳读窗口的终点不会随播放推进变大：窗口尾巴不足 minFetchBytes 时按 minFetchBytes 放开，
+    /// 否则攒批规则会一直等、播放器又在等这段数据，两边互相卡死
     static func allowedEnd(for offset: Int64, horizon: Int64, windows: [Range<Int64>]) -> Int64 {
         var end = horizon
-        for w in windows where w.lowerBound <= offset && offset < w.upperBound { end = max(end, w.upperBound) }
+        for w in windows where w.lowerBound <= offset && offset < w.upperBound {
+            end = max(end, w.upperBound, offset + minFetchBytes)
+        }
         return end
     }
 

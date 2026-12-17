@@ -11,6 +11,8 @@ struct DYPhotoViewerTarget: Identifiable {
     let start: Int
     /// 网页里已显示的图片像素（base64 解出来的），原图取不到时兜底
     var fallbacks: [Data?] = []
+    /// 单击画面直接关闭（默认单击只切换工具栏）
+    var tapToClose = false
 }
 
 struct DYPhotoViewer: UIViewControllerRepresentable {
@@ -18,7 +20,7 @@ struct DYPhotoViewer: UIViewControllerRepresentable {
     let onClose: () -> Void
 
     func makeUIViewController(context: Context) -> DYPhotoPagerController {
-        DYPhotoPagerController(urls: target.urls, fallbacks: target.fallbacks, start: target.start, onClose: onClose)
+        DYPhotoPagerController(urls: target.urls, fallbacks: target.fallbacks, start: target.start, tapToClose: target.tapToClose, onClose: onClose)
     }
     func updateUIViewController(_ vc: DYPhotoPagerController, context: Context) {}
 }
@@ -40,6 +42,7 @@ final class DYPhotoPagerController: UIViewController, UIPageViewControllerDataSo
     private let fallbacks: [Data?]
     private var index: Int
     private let onClose: () -> Void
+    private let tapToClose: Bool
     private let pager = UIPageViewController(transitionStyle: .scroll, navigationOrientation: .horizontal,
                                             options: [.interPageSpacing: 20])
     private let backdrop = UIView()
@@ -47,7 +50,8 @@ final class DYPhotoPagerController: UIViewController, UIPageViewControllerDataSo
     private let counter = UILabel()
     private var chromeHidden = false
 
-    init(urls: [URL], fallbacks: [Data?] = [], start: Int, onClose: @escaping () -> Void) {
+    init(urls: [URL], fallbacks: [Data?] = [], start: Int, tapToClose: Bool = false, onClose: @escaping () -> Void) {
+        self.tapToClose = tapToClose
         self.urls = urls
         self.fallbacks = fallbacks
         self.index = min(max(start, 0), max(urls.count - 1, 0))
@@ -111,7 +115,10 @@ final class DYPhotoPagerController: UIViewController, UIPageViewControllerDataSo
         guard urls.indices.contains(i) else { return nil }
         let p = DYPhotoPage(url: urls[i], index: i)
         p.fallback = fallbacks.indices.contains(i) ? fallbacks[i] : nil
-        p.onSingleTap = { [weak self] in self?.toggleChrome() }
+        p.onSingleTap = { [weak self] in
+            guard let self else { return }
+            if self.tapToClose { self.close() } else { self.toggleChrome() }
+        }
         p.onDismissProgress = { [weak self] f in self?.setDismissProgress(f) }
         p.onDismiss = { [weak self] in self?.close(animatedFromPage: true) }
         return p
@@ -239,8 +246,11 @@ final class DYPhotoPage: UIViewController, UIScrollViewDelegate, UIGestureRecogn
                 // 内嵌 base64（私信图片缩略图）：直接解码
                 data = Data(base64Encoded: String(raw[raw.index(after: comma)...]), options: .ignoreUnknownCharacters)
             } else {
-                // 私信图片缓存里存的可能是加密原图（网页解密后才画出来），解不出图就当没缓存
-                data = DYChatImageCache.shared.cachedData(for: raw).flatMap { UIImage(data: $0) != nil ? $0 : nil }
+                // 私信图片缓存里存的可能是加密原图（网页解密后才画出来），解不出图就当没缓存。
+                // 读盘 + 解码放后台：原来在 @MainActor 的 Task 里同步读，打开大图会先卡一下。
+                data = await Task.detached(priority: .userInitiated) {
+                    DYChatImageCache.shared.cachedData(for: raw).flatMap { UIImage(data: $0) != nil ? $0 : nil }
+                }.value
                 if data == nil { DYLiveModel.log("DDPHOTO cache miss-or-undecodable") }
             }
             if data == nil, url.scheme != "data", let u = URL(string: raw) {

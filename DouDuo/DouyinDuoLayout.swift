@@ -1,4 +1,4 @@
-// DouDuo 三姿态：外屏 / 半折叠 / 内屏平放。
+// 抖多三姿态：外屏 / 半折叠 / 内屏平放。
 // iOS 27.1 用 ArrangementView.overlay（书本：视频 leading、评论 trailing；桌面：视频在上、评论在下）。
 // 更低版本回退容器宽度 wide>=700，不读方向、不读 UIScreen。
 import SwiftUI
@@ -308,6 +308,77 @@ struct DYRailReservedNudge: ViewModifier {
     }
 }
 
+/// 贴屏幕左 / 右缘的控件避开灵动岛 / 前摄挖孔：只横向往屏内挪，不改竖向位置、不占布局。
+/// 直板机横屏时灵动岛在短边那一侧，正好压住贴边的按钮；竖屏、没相交时不动。
+/// 直板机系统只公开整条状态栏，挖孔位置读 DYCameraCutout（进度圈同一来源）；Duo 外屏走系统遮挡区。
+struct DYIslandSideAvoid: ViewModifier {
+    var gap: CGFloat = 8
+    func body(content: Content) -> some View {
+        DYIslandSideAvoidBox(gap: gap) { content }
+    }
+}
+
+enum DYIslandSideAvoidMath {
+    /// frame / island 都在同一坐标系（窗口）。竖向相交且挖孔压住控件的左缘或右缘时，返回往屏内挪的距离（带符号）
+    static func shift(frame: CGRect, island: CGRect, windowWidth: CGFloat, gap: CGFloat) -> CGFloat {
+        guard frame.width > 1, frame.height > 1, island.width > 1, island.height > 1,
+              island.minY < frame.maxY, island.maxY > frame.minY,
+              island.minX < frame.maxX, island.maxX > frame.minX else { return 0 }
+        // 挖孔在屏幕左半：控件往右让；在右半：往左让
+        if island.midX < windowWidth / 2 { return island.maxX + gap - frame.minX }
+        return island.minX - gap - frame.maxX
+    }
+}
+
+private struct DYIslandSideAvoidBox<Content: View>: View {
+    var gap: CGFloat
+    @ViewBuilder var content: () -> Content
+    @State private var shift: CGFloat = 0
+
+    private struct Probe: Equatable {
+        var frame: CGRect
+        var regions: [CGRect]
+    }
+
+    var body: some View {
+        content()
+            .offset(x: shift)
+            // 量未平移的布局框，平移不会反过来影响测量
+            .background {
+                Color.clear
+                    .onGeometryChange(for: Probe.self) { proxy in
+                        var regions: [CGRect] = []
+                        if #available(iOS 27.1, *) {
+                            for r in proxy.reservedRegions(kind: .occlusion) where r.isActive {
+                                let f = r.frame.offsetBy(dx: proxy.frame(in: .global).minX, dy: proxy.frame(in: .global).minY)
+                                if f.width > 8, f.height > 8, f.width < 70, f.height < 70 { regions.append(f) }
+                            }
+                        }
+                        return Probe(frame: proxy.frame(in: .global), regions: regions)
+                    } action: { probe in
+                        update(probe)
+                    }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+                // 转屏后窗口坐标里的挖孔位置变了，下一次布局会重新量；这里只复位，避免带着旧位移闪一下
+                shift = 0
+            }
+    }
+
+    @MainActor private func update(_ probe: Probe) {
+        let windowWidth = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.keyWindow != nil })?.keyWindow?.bounds.width ?? 0
+        var islands = probe.regions
+        if !DYDuoMetrics.isDuoHardware, let island = DYCameraCutout.islandInWindow() { islands.append(island) }
+        var out: CGFloat = 0
+        for island in islands {
+            let d = DYIslandSideAvoidMath.shift(frame: probe.frame, island: island, windowWidth: windowWidth, gap: gap)
+            if abs(d) > abs(out) { out = d }
+        }
+        if abs(out - shift) > 0.5 { shift = out }
+    }
+}
+
 @available(iOS 27.1, *)
 private struct DYRailReservedNudgeBox<Content: View>: View {
     var railEdge: HorizontalEdge?
@@ -492,6 +563,24 @@ struct DYInlineCommentPlacement {
     }
 }
 
+extension DYInlineCommentPlacement {
+    /// 普通竖屏手机：评论是压在下方的底部面板，横屏视频不挪就会被面板盖住一截。
+    /// 返回面板上沿以上、状态栏以下的区域里视频该落的位置（宽度同视口，高度已按可用空间收缩），
+    /// 交给播放层按评论上移同一套位移处理。
+    @MainActor static func sheetVideoFrame(_ geo: GeometryProxy, aweme: DYAweme?, sheetShown: Bool) -> CGRect? {
+        guard sheetShown, let aweme, applies(to: aweme, enabled: true), !DYDuoMetrics.foldIsActive(geo),
+              geo.size.width < DYDuoMetrics.legacyWideMin, geo.size.height > geo.size.width else { return nil }
+        let bounds = geo.frame(in: .global)
+        let bottom = bounds.maxY + DYDuoMetrics.bottomSafeAreaExtension(in: geo)
+        let top = max(bounds.minY, DYDuoMetrics.windowSafeTop)
+        let region = bottom * 0.38 - top
+        guard region > 40 else { return nil }
+        let fitted = DYVideoFit.contentSize(container: bounds.size, videoAspect: aweme.videoAspect, fillWidth: false)
+        let height = min(fitted.height, region)
+        return CGRect(x: bounds.minX, y: top + (region - height) / 2, width: bounds.width, height: height)
+    }
+}
+
 extension EnvironmentValues {
     @Entry var dyCommentVideoFrame: CGRect? = nil
     @Entry var dyInlineCommentVisible = false
@@ -505,13 +594,15 @@ struct DYInlineCommentOverlay: ViewModifier {
     let bridge: DouyinBridge
     let aweme: DYAweme?
     var focus: DYCommentFocus? = nil
+    /// 评论走底部面板时，视频该落的位置（见 sheetVideoFrame）
+    var sheetVideoFrame: CGRect? = nil
     let onClose: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         content
-            .environment(\.dyCommentVideoFrame, placement?.videoFrame)
+            .environment(\.dyCommentVideoFrame, placement?.videoFrame ?? sheetVideoFrame)
             .environment(\.dyInlineCommentVisible, placement != nil)
             .allowsHitTesting(placement == nil)
             .accessibilityHidden(placement != nil)
@@ -762,7 +853,7 @@ struct DYCommentPlayerLayout<Video: View>: View {
     @ViewBuilder var video: (EdgeInsets) -> Video
 
     private var usesClassicLayout: Bool {
-        if #available(iOS 27.1, *) { return chromeModeRaw == DDChromeMode.duoClassic.rawValue }
+        if #available(iOS 27.1, *) { return DDChromeMode.isClassic(chromeModeRaw) }
         return false
     }
 
@@ -840,7 +931,6 @@ struct DYCommentPlayerLayout<Video: View>: View {
                         .id(aweme.id)
                         .frame(width: layout.paneSize.width, height: layout.paneSize.height)
                         .clipped()
-                        .dyDeskLight(layout.resident && !layout.sideBySide, videoHeight: layout.videoSize.height)
                         .overlay(alignment: .leading) {
                             if layout.sideBySide { Color(uiColor: .separator).frame(width: 0.5) }
                         }
@@ -867,7 +957,11 @@ struct DYCommentPlayerLayout<Video: View>: View {
             .animation(!searchPresented && layout.sideBySide ? .snappy : nil, value: showComments)
             .animation(searchPresented ? nil : .snappy, value: layout.resident)
             .modifier(DYInlineCommentOverlay(placement: placement, bridge: bridge, aweme: commentItem,
-                                             focus: focus, onClose: { showComments = false }))
+                                             focus: focus,
+                                             sheetVideoFrame: DYInlineCommentPlacement.sheetVideoFrame(
+                                                geo, aweme: commentItem,
+                                                sheetShown: showsComments && placement == nil && !layout.sideBySide && !layout.resident),
+                                             onClose: { showComments = false }))
             .dyBottomSheet(isPresented: Binding(
                 get: { showsComments && placement == nil && !layout.sideBySide && !layout.resident },
                 set: { if placement == nil && !layout.sideBySide && !layout.resident { showComments = $0 } }
@@ -936,9 +1030,17 @@ struct DYClosedPortraitAlignment: ViewModifier {
     let viewport: CGSize
     let videoAspect: Double
     let fills: Bool
+    /// Fit 画面是否偏上摆放。评论把视频移到上方时由评论的位移接管，这里不再叠加。
+    var raisesFit: Bool = true
+    /// 概念模式右侧按钮列上下居中：画面也放正中，跟点赞那一列对齐，不再偏上
+    @AppStorage(DDChromeMode.key) private var chromeModeRaw = DDChromeMode.classic.rawValue
     func body(content: Content) -> some View {
+        let fitted = DYVideoFit.contentSize(container: viewport, videoAspect: videoAspect, fillWidth: fills)
+        let centered = chromeModeRaw == DDChromeMode.conceptRail.rawValue
         content.offset(x: DYDuoMetrics.closedPortraitVideoOffset(viewport: viewport, videoAspect: videoAspect,
-                       fills: fills, isDuo: DYDuoMetrics.isDuoHardware, isClosed: hingeClosed))
+                                                                 fills: fills, isDuo: DYDuoMetrics.isDuoHardware, isClosed: hingeClosed),
+                       y: raisesFit && !centered ? DYVideoFit.fitVerticalBias(viewport: viewport, fitted: fitted,
+                                                                               isDuo: DYDuoMetrics.isDuoHardware) : 0)
     }
 }
 

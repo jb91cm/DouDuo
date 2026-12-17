@@ -57,6 +57,10 @@ extension DYRecommendFeedHost {
             // 点下去同一帧就出提示：不等 Task 排到下一轮，也不等正在进行的预取
             if !feed.offlinePlayback { feed.showRefreshingToast() }
             Task { await refreshRecommendations() }
+        } else if target == .follow, tab == .follow {
+            // 关注页不再单独摆刷新按钮：已在这个页时再点一次「关注」就重拉第一页。
+            DYLiveModel.log("DDFOLLOW tap selected follow → refresh")
+            NotificationCenter.default.post(name: .dyRefreshFollowFeed, object: nil)
         } else {
             switchTab(target)
         }
@@ -64,6 +68,16 @@ extension DYRecommendFeedHost {
 
     var currentIndex: Int? { currentID.flatMap { id in feed.items.firstIndex { $0.id == id } } }
     var current: DYAweme? { currentIndex.map { feed.items[$0] } }
+
+    /// 用户在看得见但不是当前条的视频上拖了进度条：把推荐流切到那一条。
+    /// 抽成方法而不是写在 body 的 onReceive 闭包里，避免大 body 类型检查超时。
+    func activateRequestedVideo(_ note: Notification) {
+        guard let id = note.object as? String,
+              feed.items.contains(where: { $0.id == id }),
+              currentID != id else { return }
+        currentID = id
+        scrollID = id
+    }
 
     /// 半折叠触控板上下滑：只翻推荐页（+1 下一条 / -1 上一条），同自动连播的滑动动画
     func pageBy(_ step: Int) {
@@ -224,6 +238,11 @@ extension DYRecommendFeedHost {
         feed.pathIsOffline = offline
         if !offline {
             guard feed.offlinePlayback, pathChanged || refresh else { return }
+            if feed.items.isEmpty {
+                // 没有可播的离线视频：监视器报回在线时直接拉推荐，不要走「保留当前离线条」那条空恢复。
+                await retryEmptyRecommendations(recheckPath: false)
+                return
+            }
             await resumeOnlineRecommendations()
             if feed.offlinePlayback { scheduleOnlineRecovery() }
             return
@@ -420,7 +439,8 @@ extension DYRecommendFeedHost {
     }
 
     func openSearch() {
-        DYSearchSession.transition { showComments = false; searchSession = DYSearchSession() }
+        let current = currentID.flatMap { id in feed.items.first { $0.id == id } }
+        DYSearchSession.transition { showComments = false; searchSession = DYSearchSession(context: current) }
     }
 
     /// 自动连播：播完滑到下一条；快到底时先补一页
@@ -445,9 +465,80 @@ extension DYRecommendFeedHost {
         }
     }
 
+    /// 画中画小窗连播（DYPiPChain）：某条之后的下一条；到尾就先补一页。离线播放不走小窗连播
+    func pipNext(after id: String) async -> DYAweme? {
+        guard !feed.offlinePlayback, let i = feed.items.firstIndex(where: { $0.id == id }) else { return nil }
+        if i + 1 < feed.items.count { return feed.items[i + 1] }
+        await feed.loadMore(bridge)
+        guard let j = feed.items.firstIndex(where: { $0.id == id }), j + 1 < feed.items.count else { return nil }
+        return feed.items[j + 1]
+    }
+
+    /// 小窗连播交回：列表跳到小窗里最后那条（直接切，不放动画），从那个进度接着播
+    func pipSettle(_ id: String, _ seconds: Double) {
+        guard feed.items.contains(where: { $0.id == id }) else { return }
+        if seconds > 1 { resume[id] = seconds }
+        if currentID != id { currentID = id; scrollID = id }
+    }
+
+    /// 「信息」入口红点 = 互动通知未读 + 私信会话未读（与信息页列表同口径）。
+    /// 通知数接口失败时沿用上次的通知数，私信部分照样按缓存更新。
     func refreshNoticeUnread() async {
-        guard let groups = try? await bridge.noticeCounts() else { return }
-        noticeUnread = DYMessageCache.shared.maskedBadge(groups)
+        let cache = DYMessageCache.shared
+        if let groups = try? await bridge.noticeCounts() { cache.lastNoticeBadge = cache.maskedBadge(groups) }
+        let total = (cache.lastNoticeBadge ?? 0) + cache.conversationUnread
+        if noticeUnread != total {
+            DYLiveModel.log("DDNOTICE entry badge \(noticeUnread)->\(total) notice=\(cache.lastNoticeBadge ?? -1) chat=\(cache.conversationUnread)")
+            noticeUnread = total
+        }
+    }
+
+    /// 停在视频页时定时刷新入口红点：私信列表由后台预热约 20 秒同步一次，这里 30 秒合计一次。
+    /// 切后台、信息页打开时跳过；回到前台立即刷一次。
+    func pollNoticeUnread() async {
+        await refreshNoticeUnread()
+        var last = Date()
+        var wasActive = true
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(2))
+            if Task.isCancelled { return }
+            let active = UIApplication.shared.applicationState == .active
+            defer { wasActive = active }
+            guard active, !DYChatWebSession.shared.messagesAreVisible else { continue }
+            guard !wasActive || Date().timeIntervalSince(last) >= 30 else { continue }
+            last = Date()
+            await refreshNoticeUnread()
+        }
+    }
+
+    /// 空推荐页的「重试」，以及授权回到前台后的自动恢复。
+    /// `loadMore` 在 `offlinePlayback` 时直接返回，所以先退出离线锁再拉。路径监视器可能仍报无网络（权限弹窗后不再回调），这里不拿它当闸门。
+    func retryEmptyRecommendations(recheckPath: Bool = true) async {
+        guard feed.items.isEmpty, !feed.loading, !feed.recoveringEmpty else { return }
+        feed.recoveringEmpty = true
+        defer { feed.recoveringEmpty = false }
+        if recheckPath { DYOfflineDownloads.shared.recheck() }
+        bridge.reloadIfStalled()
+        if feed.offlinePlayback {
+            feed.onlineRecoveryTask?.cancel()
+            feed.onlineRecoveryTask = nil
+            feed.offlinePlayback = false
+            feed.offlineEpoch += 1
+            feed.pathIsOffline = false
+            DYLiveModel.log("DDOFFLINE retry escape")
+        }
+        feed.error = nil
+        await feed.loadMore(bridge)
+        if currentID == nil { currentID = feed.items.first?.id }
+        if !feed.items.isEmpty { focusCurrent() }
+        DYLiveModel.log("DDOFFLINE retry result n=\(feed.items.count)")
+    }
+
+    /// 回到前台、监视器重建后：空列表还停在离线锁或错误页就再拉一次。正常加载中（没有错误、没进离线）不打扰。
+    func recoverStuckEmptyFeed() async {
+        guard initialized, feed.items.isEmpty, !feed.loading, !feed.recoveringEmpty else { return }
+        guard feed.offlinePlayback || feed.error != nil else { return }
+        await retryEmptyRecommendations(recheckPath: false)
     }
 
     func reloadRecommendationsAfterLogin() {

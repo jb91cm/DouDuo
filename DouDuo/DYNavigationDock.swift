@@ -100,11 +100,11 @@ struct DYSystemTabBar: ViewModifier {
     var owner: DYMainTab? = nil
     @AppStorage(DDChromeMode.key) private var mode = DDChromeMode.classic.rawValue
     @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 27.1, *), mode == DDChromeMode.duoClassic.rawValue {
+        if #available(iOS 27.1, *), DDChromeMode.isClassic(mode) {
             content.toolbarVisibility(.hidden, for: .tabBar)
                 .toolbarVerticalBehavior(.disabled)
                 .toolbarBackgroundVisibility(.hidden, for: .bottomBar)
-                .safeAreaPadding(.bottom, hidden || owner == nil ? 0 : DYClassicBottomBarHeight)
+                .safeAreaPadding(.bottom, hidden || owner == nil || owner == .home && DDChromeMode.isConcept(mode) ? 0 : DYClassicBottomBarHeight)
                 .onChange(of: hidden, initial: true) { _, h in
                     if let owner { DYClassicBarState.shared.set(owner, hidden: h) }
                 }
@@ -382,26 +382,29 @@ struct DYNativeVideoActions: View {
             }
         }
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Group {
-                    if let onBack { standaloneControls(onBack) }
-                    else { cleanButton }
-                }
-                .background(DYToolbarFrameReader { frame, height in
-                    withTransaction(Transaction(animation: nil)) {
-                        anchorFrame = frame
-                        windowHeight = height
+            // SDK 27 把 ToolbarContent.hidden(_:) 标成了 iOS 不可用。
+            // 直接不生成这一项，而不是留一个空内容的 ToolbarItem 占槽位（后者会让右边控件整体错位）。
+            if onBack != nil, verticalEdge != nil {
+                ToolbarItem(placement: .primaryAction) {
+                    Group {
+                        if let onBack { standaloneControls(onBack) }
+                        else { cleanButton }
                     }
-                })
+                    .background(DYToolbarFrameReader { frame, height in
+                        withTransaction(Transaction(animation: nil)) {
+                            anchorFrame = frame
+                            windowHeight = height
+                        }
+                    })
+                }
+                .axisBehavior(.verticalPreferred)
+                .visibilityPriority(.high)
             }
-            .axisBehavior(.verticalPreferred)
-            .visibilityPriority(.high)
-            .hidden(onBack == nil || verticalEdge == nil)
 
             // The stable controls anchor is independent of this group's size.
             // A new item identity invalidates the native cached fitting size.
-            ToolbarItem(id: "video-actions-\(Int(slotHeight))-\(Int(standaloneBottomClearance))", placement: .bottomBar) {
-                if verticalEdge != nil, let actions {
+            if verticalEdge != nil, let actions, !isClean {
+                ToolbarItem(id: "video-actions-\(Int(slotHeight))-\(Int(standaloneBottomClearance))", placement: .bottomBar) {
                     VStack(spacing: 4) {
                         DYAuthorAvatarControl(image: actions.avatarImage, name: actions.authorName,
                                               onAuthor: actions.onAuthor, follow: actions.follow)
@@ -419,11 +422,10 @@ struct DYNativeVideoActions: View {
                     .frame(height: slotHeight, alignment: .bottom)
                     .modifier(DYHoldBoostArea(control: actions.boost))
                 }
+                .sharedBackgroundVisibility(.hidden)
+                .axisBehavior(.verticalPreferred)
+                .visibilityPriority(.high)
             }
-            .sharedBackgroundVisibility(.hidden)
-            .axisBehavior(.verticalPreferred)
-            .visibilityPriority(.high)
-            .hidden(actions == nil || verticalEdge == nil || isClean)
         }
         // Retain the last measured slot across navigation and sheets.
     }
@@ -559,5 +561,78 @@ struct DYClassicBottomBarHost<More: View>: View {
         .frame(height: DYClassicBottomBarHeight)
         .padding(.bottom, 4)
         .ignoresSafeArea(.container, edges: .bottom)
+    }
+}
+
+/// 截图布局：右侧竖向胶囊侧边栏（首页红 / 朋友 / 加号 / 消息 / 我的）
+struct DYClassicSideBar<More: View>: View {
+    let tab: DYMainTab
+    let channelIsFollow: Bool
+    let unread: Int
+    let onHome: () -> Void
+    let onFriends: () -> Void
+    let onMessages: () -> Void
+    let onMine: () -> Void
+    @ViewBuilder let more: () -> More
+
+    var body: some View {
+        VStack(spacing: 26) {
+            item("house.fill", selected: tab == .home && !channelIsFollow, red: true, id: "douyin.side.home", action: onHome)
+            item("person.2", selected: tab == .home && channelIsFollow, id: "douyin.side.friends", action: onFriends)
+            Menu { more() } label: {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.white)
+                        .frame(width: 34, height: 24)
+                    Image(systemName: "plus")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(.black)
+                }
+                .frame(width: 48, height: 40)
+                .contentShape(Rectangle())
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .accessibilityLabel("更多")
+            .accessibilityIdentifier("douyin.more")
+            item("ellipsis.bubble", selected: tab == .messages, badge: unread, id: "douyin.side.messages", action: onMessages)
+            item("person", selected: tab == .mine, id: "douyin.side.mine", action: onMine)
+        }
+        .padding(.vertical, 22)
+        .frame(width: 56)
+        .background(.ultraThinMaterial, in: Capsule())
+        .environment(\.colorScheme, .dark)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("douyin.sideBar")
+    }
+
+    private func item(_ icon: String, selected: Bool, red: Bool = false, badge: Int = 0,
+                      id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 24, weight: .regular, design: .rounded))
+                .foregroundStyle(selected && red ? Color.red : Color.white.opacity(selected ? 1 : 0.85))
+                .frame(width: 48, height: 40)
+                .background {
+                    if selected {
+                        Circle().fill(Color.white.opacity(0.18)).frame(width: 46, height: 46)
+                    }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if badge > 0 {
+                        Text(badge > 99 ? "99+" : String(badge))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 4)
+                            .frame(minWidth: 16, minHeight: 16)
+                            .background(Capsule().fill(Color.red))
+                            .offset(x: -2, y: 0)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
+        .accessibilityValue(selected ? "已选择" : "")
     }
 }

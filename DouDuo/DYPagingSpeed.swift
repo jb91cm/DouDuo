@@ -1,6 +1,13 @@
 import SwiftUI
 import UIKit
 
+extension Notification.Name {
+    /// 用户在某个「看得见但不是当前条」的页面上拖了进度条：请分页器把这一条切成当前条。
+    /// 不切的话 playbackIsActive=false，seek 会被 canControlPlayback 拦掉，表现就是
+    /// 预览小图能出来、松手却怎么都不播。
+    static let dyRequestActivateVideo = Notification.Name("dyRequestActivateVideo")
+}
+
 /// Short-video paging only. Standard leaves SwiftUI's delegate and animation untouched.
 enum DYPagingSpeed: String, CaseIterable, Identifiable {
     static let key = "douyin_paging_speed_v1"
@@ -89,6 +96,13 @@ final class DYPagingSpeedHost: UIView {
         var ancestor = superview
         while let view = ancestor, !(view is UIScrollView) { ancestor = view.superview }
         guard let scroll = ancestor as? UIScrollView else { return }
+        // 竖向翻页只认一根手指：两根手指落下（双指滑 / 捏合）时翻页不起步，画面不会先被拖动再弹回
+        if scroll.isPagingEnabled, scroll.panGestureRecognizer.maximumNumberOfTouches != 1 {
+            scroll.panGestureRecognizer.maximumNumberOfTouches = 1
+        }
+        // 点状态栏 / 灵动岛的系统「回到顶部」对竖向翻页没意义：直接跳到第一条，不经过停住回调，
+        // 播放权不交接，画面停在一条没起播的黑视频上
+        if scroll.isPagingEnabled, scroll.scrollsToTop { scroll.scrollsToTop = false }
         if proxy?.scroll !== scroll || (proxy != nil && scroll.delegate !== proxy) { detach() }
         guard let duration else { detach(); return }
         if let proxy { proxy.duration = duration; return }
@@ -206,8 +220,6 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
     private var earlyFired = false
     private var writing = false
     private var jumpFixes = 0
-    /// 每条被拦次数（同一条拦太多就放行，避免永久卡住）
-    private var blockedCount: [String: Int] = [:]
     private var target: CGPoint?
     private var start = CGPoint.zero
     private var startTime: CFTimeInterval = 0
@@ -240,6 +252,11 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
         super.responds(to: selector) || original?.responds(to: selector) == true
     }
     override func forwardingTarget(for selector: Selector!) -> Any? { original }
+
+    func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
+        DYLiveModel.log("DDPAGE scrollToTop blocked off=\(Int(scrollView.contentOffset.y))")
+        return false
+    }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         original?.scrollViewDidScroll?(scrollView)
@@ -308,18 +325,10 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
         // 只拦「往前翻」；往回翻是看过的，直接放行
         let curIndex = baseIndex ?? index
         if index > curIndex, !DYReadiness.isReady(items[index]) {
-            let id = items[index]
-            blockedCount[id, default: 0] += 1
-            // 同一条拦了 3 次还没就绪，就放行（可能是地址失效/长视频加载慢；宁可黑一下也不能把人卡死）
-            if blockedCount[id, default: 0] <= 3 {
-                let curY = CGFloat(curIndex) * scrollView.bounds.height - scrollView.adjustedContentInset.top
-                targetID = items[curIndex]
-                target = CGPoint(x: scrollView.contentOffset.x, y: curY)
-                targetContentOffset.pointee = scrollView.contentOffset
-                DYLiveModel.log("DDBLOCK next=\(id.suffix(4)) 未就绪，弹回当前页 #\(blockedCount[id, default: 0])")
-                return
-            }
-            DYLiveModel.log("DDFORCE next=\(id.suffix(4)) 拦了 3 次仍未就绪，放行")
+            // 不再弹回：以前未就绪会把人挡回原页，目标页永远不 active →
+            // 画面黑着、上一条的音频还在放（用户反馈的「黑屏 + 上一条声音」就是这么来的）。
+            // 放行后页面自己会 setup 并起播，最多黑一下，比卡住不动强。
+            DYLiveModel.log("DDFORCE next=\(items[index].suffix(4)) 未就绪直接放行")
         }
         targetID = items[index]
         target = targetContentOffset.pointee
@@ -338,6 +347,7 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
             animationDuration = 0.16 + 0.06 * Double(min(remain, 1))
         } else { animationDuration = duration }
         let next = CADisplayLink(target: displayTarget, selector: #selector(DYPagingDisplayTarget.tick(_:)))
+        DDFrameRateCap.apply(to: next)
         link = next; next.add(to: .main, forMode: .common)
         // 不是抬手就起播（那样画面还在往上走就开播了）。
         if let id = targetID, id != currentID() {
@@ -415,6 +425,7 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
         // 比手滑收尾（0.16–0.22s）慢一点：没有手指带着，要看得出是「滑上来」而不是闪过去
         animationDuration = 0.34
         let next = CADisplayLink(target: displayTarget, selector: #selector(DYPagingDisplayTarget.tick(_:)))
+        DDFrameRateCap.apply(to: next)
         link = next; next.add(to: .main, forMode: .common)
         DYLiveModel.log("DDAUTONEXT slide \(from.suffix(4))→\(to.suffix(4))")
         return true
