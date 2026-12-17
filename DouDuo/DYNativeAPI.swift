@@ -192,6 +192,39 @@ extension DYNative {
         return Response(status: status, data: d, ms: Int(Date().timeIntervalSince(t0) * 1000))
     }
 
+    /// 已签名 POST（参数在 query，body 为空）：直播点赞这类官网用 `post(url, {}, {params})` 调的接口。
+    /// 与 `get` 同一套签名和公共参数，只换方法；a_bogus 对空表单签（官网同款）。
+    @MainActor
+    static func post(_ path: String, _ extra: [(String, String)], referer: String, needsLogin: Bool = false,
+                     base: String = DYNative.host) async throws -> Response {
+        let ck = await DYNativeCookies.load()
+        if needsLogin, (ck.map["sessionid"] ?? "").isEmpty { throw Failure.noLogin }
+        var pairs = baseParams + extra
+        if let ms = ck.map["msToken"], !ms.isEmpty { pairs.append(("msToken", ms)) }
+        let uifid = ck.map["UIFID"] ?? ck.map["UIFID_TEMP"] ?? ""
+        if !uifid.isEmpty { pairs.append(("uifid", uifid)) }
+        if let fp = ck.map["s_v_web_id"], !fp.isEmpty { pairs.append(("verifyFp", fp)); pairs.append(("fp", fp)) }
+        let qs = query(pairs)
+        let url = URL(string: base + path + "?" + qs + "&a_bogus=" + enc(DYABogus.sign(query: qs, form: "", userAgent: userAgent)))!
+        var r = URLRequest(url: url)
+        r.httpMethod = "POST"
+        r.httpBody = Data()
+        r.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        r.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        r.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+        r.setValue(referer, forHTTPHeaderField: "Referer")
+        r.setValue(base, forHTTPHeaderField: "Origin")
+        r.setValue("DOWNGRADE", forHTTPHeaderField: "x-secsdk-csrf-token")
+        if !uifid.isEmpty { r.setValue(uifid, forHTTPHeaderField: "uifid") }
+        r.setValue("1", forHTTPHeaderField: "x-tt-argus")
+        if !DYDtrait.session.isEmpty { r.setValue(DYDtrait.session, forHTTPHeaderField: "x-tt-session-dtrait") }
+        if !ck.header.isEmpty { r.setValue(ck.header, forHTTPHeaderField: "Cookie") }
+        let t0 = Date()
+        let (d, resp) = try await session.data(for: r)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
+        return Response(status: status, data: d, ms: Int(Date().timeIntervalSince(t0) * 1000))
+    }
+
     /// 已签名 POST 表单（写接口）：a_bogus 同时签 query 与表单，并带登录票据签名头。
     /// 票据读不到时抛错（不发），避免「缺票据 → 服务端 1101 作废登录」。
     @MainActor
@@ -261,9 +294,11 @@ enum DYNativePublishOutcome {
 extension DYNative {
     @MainActor
     static func publishComment(_ awemeID: String, text: String, replyID: String?, replyToReplyID: String?,
-                               ticketWeb: WKWebView?, op: String) async -> DYNativePublishOutcome {
-        var form: [(String, String)] = [("aweme_id", awemeID), ("text", text), ("text_extra", "[]"),
-                                        ("comment_send_celltime", "0"), ("comment_video_celltime", "0")]
+                               meta: DYCommentMeta, ticketWeb: WKWebView?, op: String) async -> DYNativePublishOutcome {
+        // 字段与顺序照官方网页客户端
+        var form: [(String, String)] = [("aweme_id", awemeID), ("comment_send_celltime", String(meta.sendCellMS)),
+                                        ("comment_video_celltime", String(meta.videoCellMS)), ("one_level_comment_rank", "-1"),
+                                        ("paste_edit_method", "non_paste"), ("text", text), ("text_extra", "[]")]
         if let replyID, !replyID.isEmpty, replyID != "0" {
             form.append(("reply_id", replyID))
             form.append(("reply_to_reply_id", (replyToReplyID?.isEmpty == false ? replyToReplyID! : "0")))
@@ -336,6 +371,7 @@ fileprivate struct DYRawComment: Decodable {
     let sticker: DYRawSticker?
     let reply_id: DYFlexID?
     let reply_to_reply_id: DYFlexID?
+    let reply_to_username: String?
     let reply_comment: [DYRawComment]?
 
     private static func pick(_ o: DYRawURL?) -> (u: String, w: Double, h: Double)? {
@@ -358,7 +394,8 @@ fileprivate struct DYRawComment: Decodable {
                          avatar: user?.avatar_thumb?.url_list?.first, digg: digg_count ?? 0,
                          time: create_time ?? 0, replies: topLevel ? (reply_comment_total ?? 0) : 0, ip: ip_label,
                          sec: user?.sec_uid, userDigged: user_digged ?? 0, images: images, sticker: stk,
-                         pinned: nil, parent: reply_id?.value, uid: user?.uid?.value, replyTo: reply_to_reply_id?.value)
+                         pinned: nil, parent: reply_id?.value, uid: user?.uid?.value, replyTo: reply_to_reply_id?.value,
+                         replyToName: reply_to_username)
     }
 }
 
@@ -410,6 +447,15 @@ extension DYNative {
 
 // MARK: - 直播发言（写）
 
+/// 直播点赞的结果。和发言一样：只有平台明确答复才算数，结果不明不重试（连点会刷成几十个赞）。
+enum DYLiveLikeOutcome: Equatable {
+    case liked
+    /// 平台明确拒绝（频控 / 未登录 / 房间不允许点赞）；message 是平台给的提示
+    case rejected(code: Int, message: String?)
+    case unknown(String)
+    case unavailable(String)
+}
+
 enum DYLiveChatOutcome {
     case sent(msgID: String?)
     /// 平台明确拒绝（风控、禁言、参数不对），可以判断没发出去
@@ -421,6 +467,11 @@ enum DYLiveChatOutcome {
 }
 
 extension DYNative {
+    /// 直播间写操作（发言、点赞）走原生直连：关。
+    /// 直连请求不带登录票据签名头，扫码登录的会话发出去先回 403，随后服务端作废整个登录（直播间、私信、我的页一起掉）。
+    /// 发言改回网页里官方编辑器提交；点赞没有网页兜底，只做本地动画。查清票据签名前不许开。
+    static let liveWriteEnabled = false
+
     /// 直播发言：和发评论一样自己签 a_bogus，用共享的网页登录 cookie 直连 live.douyin.com。
     /// 官网直播间没有发送按钮，编辑器只绑了回车，所以原生直发比在隐藏页里伪造输入更可靠。
     @MainActor
@@ -441,6 +492,31 @@ extension DYNative {
                 let mid = data?["msg_id_str"] ?? data?["msg_id"] ?? data?["id"]
                 return .sent(msgID: mid.map { "\($0)" })
             }
+            let msg = (data?["prompts"] as? String) ?? (data?["message"] as? String) ?? (obj["status_msg"] as? String)
+            return .rejected(code: code, message: msg)
+        } catch {
+            return .unknown("\(error)")
+        }
+    }
+
+    /// 直播间点赞：官网 POST /webcast/room/like/，参数 room_id + count（官网双击一次 count=1，连点会合并成更大的数）。
+    /// 和直播发言一样自己签 a_bogus、带登录 cookie。官网这个接口 query 传参、body 为空，所以沿用 get 的签名方式，
+    /// 只把方法换成 POST（见 `post(_:_:referer:needsLogin:base:)`）。
+    @MainActor
+    static func sendLiveLike(roomID: String, webRID: String, count: Int = 1) async -> DYLiveLikeOutcome {
+        let ck = await DYNativeCookies.load()
+        guard !(ck.map["sessionid"] ?? "").isEmpty else { return .unavailable("未登录") }
+        do {
+            let r = try await post("/webcast/room/like/",
+                                   [("room_id", roomID), ("count", String(max(1, count)))],
+                                   referer: "https://live.douyin.com/\(webRID)", needsLogin: true,
+                                   base: "https://live.douyin.com")
+            guard let obj = (try? JSONSerialization.jsonObject(with: r.data)) as? [String: Any] else {
+                return .unknown("HTTP \(r.status) 响应无法解析")
+            }
+            let code = (obj["status_code"] as? Int) ?? Int(obj["status_code"] as? String ?? "") ?? -1
+            if code == 0 { return .liked }
+            let data = obj["data"] as? [String: Any]
             let msg = (data?["prompts"] as? String) ?? (data?["message"] as? String) ?? (obj["status_msg"] as? String)
             return .rejected(code: code, message: msg)
         } catch {
