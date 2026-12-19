@@ -166,7 +166,6 @@ struct STPaperPlaneFlight: View {
     @State private var flying = false
     var body: some View {
         Image(systemName: "paperplane.fill")
-            .foregroundStyle(.white)
             .offset(x: flying ? 34 : 0, y: flying ? -30 : 0)
             .rotationEffect(.degrees(flying ? 24 : 0))
             .opacity(flying ? 0 : 1)

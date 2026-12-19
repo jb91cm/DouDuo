@@ -4322,6 +4322,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         .sheet(isPresented: $showCreateMenu) {
             NavigationStack {
                 Form { moreExtrasMenu }
+                    .stBorderBeam(cornerRadius: 20)
                     .navigationTitle("更多")
                     .navigationBarTitleDisplayMode(.inline)
             }
@@ -5826,7 +5827,7 @@ struct DYClassicVideoPage: View {
             bottomItem(liked ? "heart.fill" : "heart", DYFormat.count(item.stats.digg + (liked ? 1 : 0)),
                        tint: liked ? theme.status.danger.color(for: scheme) : fg, "douyin.like", onLike)
             bottomItem(collected ? "star.fill" : "star", DYFormat.count(item.stats.collect + (collected ? 1 : 0)),
-                       tint: collected ? theme.status.warning.color(for: scheme) : fg, "douyin.collect", onCollect)
+                       tint: collected ? theme.status.warning.color(for: scheme) : fg, "douyin.collect", popActive: collected, onCollect)
             bottomItem("arrowshape.turn.up.right.fill", DYFormat.count(item.stats.share), tint: fg, "douyin.share") { showShare = true }
             bottomItem("ellipsis.bubble.fill", DYFormat.count(item.stats.comment), tint: fg, "douyin.comments", onComments)
         }
@@ -5835,12 +5836,13 @@ struct DYClassicVideoPage: View {
         .accessibilityIdentifier("douyin.video.actions")
     }
 
-    private func bottomItem(_ icon: String, _ text: String, tint: Color, _ id: String, _ act: @escaping () -> Void) -> some View {
+    private func bottomItem(_ icon: String, _ text: String, tint: Color, _ id: String, popActive: Bool = false, _ act: @escaping () -> Void) -> some View {
         Button(action: { if !boost.blocksTap { act() } }) {
             HStack(spacing: 6) {
                 Image(systemName: icon)
                     .font(.system(size: 26, weight: .regular, design: .rounded))
                     .foregroundStyle(tint)
+                    .stStarPop(active: popActive)
                 Text(text).font(.system(size: 17, weight: .semibold)).monospacedDigit()
                     .foregroundStyle(fgText)
                     .lineLimit(1).minimumScaleFactor(0.7)
@@ -6139,6 +6141,8 @@ struct DYCommentPanel: View {
     @State private var atLoading = false
     @State private var atError: String?
     @State private var sending = false
+    @State private var sendFlights = 0
+    @State private var panelAppeared = false
     /// 先上屏的本地评论（id 以 local- 开头）：发送中 / 失败可重发 / 结果不明
     @State private var pending: [String: DYPendingSend] = [:]
     /// 结果不明的那条要重发：先二次确认，免得发两条
@@ -6270,6 +6274,8 @@ struct DYCommentPanel: View {
         Group {
             if usesClassicComments { classicBody } else { upstreamBody }
         }
+        .stBlurScaleModal(presented: panelAppeared)
+        .onAppear { panelAppeared = true }
         .accessibilityValue(usesClassicComments ? "经典评论" : "上游评论")
         .dyReloginSheet(isPresented: $showRelogin, bridge: bridge) { ok in
             sendErr = ok ? "已核验账号资料；评论权限未确认，草稿已保留，请勿连续重发" : "未完成账号核验；原登录和草稿未自动清理"
@@ -6315,7 +6321,7 @@ struct DYCommentPanel: View {
                         ProgressView().frame(maxWidth: .infinity)
                             .onAppear { Task { await load() } }
                     } else if items.isEmpty {
-                        Text("还没有评论").font(.footnote).foregroundStyle(.themeTextSecondary).frame(maxWidth: .infinity)
+                        STAuroraShimmerText(text: "还没有评论", font: .footnote).frame(maxWidth: .infinity)
                     }
                 }
                 .scrollTargetLayout()   // 评论位置记忆要知道哪条在屏幕最上面
@@ -6393,7 +6399,7 @@ struct DYCommentPanel: View {
                                 ProgressView().frame(maxWidth: .infinity)
                                     .onAppear { Task { await load() } }
                             } else if items.isEmpty {
-                                Text("还没有评论").font(.footnote).foregroundStyle(.themeTextSecondary)
+                                STAuroraShimmerText(text: "还没有评论", font: .footnote)
                                     .frame(maxWidth: .infinity)
                             }
                         }
@@ -6580,9 +6586,9 @@ struct DYCommentPanel: View {
                     .accessibilityLabel("收起键盘")
                     .accessibilityIdentifier("douyin.comment.dismissKeyboard")
                 }
-                Button { Task { await send() } } label: {
+                Button { sendFlights += 1; Task { await send() } } label: {
                     if sending { ProgressView().controlSize(.small) }
-                    else { Image(systemName: "paperplane.fill").font(.body.weight(.semibold)) }
+                    else { STPaperPlaneFlight(trigger: sendFlights).font(.body.weight(.semibold)) }
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(hasCommentContent ? theme.accent.color(for: scheme) : Color.secondary)

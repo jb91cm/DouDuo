@@ -2695,6 +2695,7 @@ struct DYNoticeListScreen: View {
     @State private var replying: DYNotice?
     @State private var replyDraft = ""
     @State private var replySending = false
+    @State private var replyFlights = 0
     @State private var replyErr: String?
     @State private var showRelogin = false
     @State private var replied: Set<String> = []
@@ -2883,9 +2884,9 @@ struct DYNoticeListScreen: View {
                     .accessibilityLabel("收起键盘")
                 }
                 let empty = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                Button { Task { await sendReply() } } label: {
+                Button { replyFlights += 1; Task { await sendReply() } } label: {
                     if replySending { ProgressView().controlSize(.small).tint(.primary) }
-                    else { Image(systemName: "paperplane.fill").font(.body.weight(.semibold)) }
+                    else { STPaperPlaneFlight(trigger: replyFlights).font(.body.weight(.semibold)) }
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(empty ? Color.primary.opacity(0.35) : Color.primary)
