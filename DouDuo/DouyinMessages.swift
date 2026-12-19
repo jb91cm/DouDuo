@@ -5609,9 +5609,7 @@ private struct DYChatWorkPlayer: View {
                          loadOlder: { await loadOlderCards() },
                          onAuthor: { _ in }, hardStopOnDismiss: true, presentsAuthor: true)
             if let toast {
-                Text(toast).font(.footnote.weight(.medium)).foregroundStyle(.white)
-                    .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(Capsule().fill(.black.opacity(0.62)))
+                STDynamicPillToast(text: toast)
                     .padding(.top, 60)
                     .allowsHitTesting(false)
             }

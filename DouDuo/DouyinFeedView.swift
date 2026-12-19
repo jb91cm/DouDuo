@@ -2767,11 +2767,8 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                 recommendArea
             }
             if let t = feed.toast {
-                Text(t).font(.footnote.weight(.medium)).foregroundStyle(.white)
-                    .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(Capsule().fill(.black.opacity(0.62)))
+                STDynamicPillToast(text: t)
                     .frame(maxHeight: .infinity, alignment: .center)
-                    .transition(.opacity)
                     .allowsHitTesting(false)
                     .accessibilityIdentifier("douyin.toast")
             }
@@ -4591,11 +4588,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                 if width > 1 { channelWidth = width }
             }
             if let t = feed.toast {
-                Text(t).font(.footnote.weight(.medium)).foregroundStyle(.white)
-                    .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(Capsule().fill(.black.opacity(0.62)))
+                STDynamicPillToast(text: t)
                     .frame(maxHeight: .infinity, alignment: .center)
-                    .transition(.opacity)
                     .allowsHitTesting(false)
                     .accessibilityIdentifier("douyin.toast")
             }
@@ -5635,6 +5629,8 @@ struct DYClassicVideoPage: View {
                                })
             }
 
+            STHeartBurst(trigger: heart, tint: theme.status.danger.color(for: scheme))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             if heart && !cleanScreen {
                 Image(systemName: "heart.fill")
                     .font(.system(size: theme.typography.pointSize(.splash)))
@@ -5852,7 +5848,7 @@ struct DYClassicVideoPage: View {
             .contentShape(Rectangle())
             .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(STSpringPressStyle())
         .accessibilityIdentifier(id)
     }
 
