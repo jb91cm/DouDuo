@@ -3866,6 +3866,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     @State private var forwardedChat: DYForwardReceipt?
     @State private var visibleVideo: DYAweme?
     @State private var cleanScreen = false
+    @State private var showCreateMenu = false
     private var statusBarImmersive: Bool {
         guard mainTab == .home else { return false }
         let menuImmersive = DYImmersiveState.shared.on && tab != .live && !DYPlaybackVisibility.shared.paused
@@ -4216,26 +4217,21 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     }
 
     private var systemTabs: some View {
-        TabView(selection: Binding(get: { mainTab }, set: { mainTab = $0 })) {
-            Tab("我的", systemImage: "person.crop.circle", value: DYMainTab.mine) {
-                DYMineScreen(bridge: bridge,
-                             onLogin: { reloadAfterLogin() },
-                             onAuthor: { item in
-                                 mainTab = .home
-                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { authorTarget = item.author }
-                             },
-                             onMessages: { mainTab = .messages })
-                    .environment(\.dyMineVisible, mainTab == .mine)
-                    .tint(nil)
-            }
-            Tab("消息", systemImage: "bubble.left.and.bubble.right", value: DYMainTab.messages) {
-                DYMessagesScreen(bridge: bridge, onMine: { mainTab = .mine }, onWeb: { url in
-                    mainTab = .home
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { web = DYWebTarget(url: url) }
-                }, forwardedShare: forwardedChat)
-                .tint(nil)
-            }
-            .badge(noticeUnread)
+        TabView(selection: Binding(get: { mainTab == .home && tab == .follow ? DYMainTab.friends : mainTab },
+                                   set: { selected in
+                                       switch selected {
+                                       case .friends:
+                                           mainTab = .home
+                                           if tab != .follow { tapChannel(.follow) }
+                                       case .create:
+                                           showCreateMenu = true
+                                       case .home:
+                                           mainTab = .home
+                                           if tab == .follow { tapChannel(.recommend) }
+                                       default:
+                                           mainTab = selected
+                                       }
+                                   })) {
             Tab("首页", systemImage: "house", value: DYMainTab.home) {
                 NavigationStack {
                     layoutRoot
@@ -4265,6 +4261,31 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                 }
                 .tint(nil)
             }
+            Tab("朋友", systemImage: "person.2", value: DYMainTab.friends) {
+                Color.clear
+            }
+            Tab("加号", systemImage: "plus.square.fill", value: DYMainTab.create) {
+                Color.clear
+            }
+            Tab("消息", systemImage: "bubble.left.and.bubble.right", value: DYMainTab.messages) {
+                DYMessagesScreen(bridge: bridge, onMine: { mainTab = .mine }, onWeb: { url in
+                    mainTab = .home
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { web = DYWebTarget(url: url) }
+                }, forwardedShare: forwardedChat)
+                .tint(nil)
+            }
+            .badge(noticeUnread)
+            Tab("我的", systemImage: "person.crop.circle", value: DYMainTab.mine) {
+                DYMineScreen(bridge: bridge,
+                             onLogin: { reloadAfterLogin() },
+                             onAuthor: { item in
+                                 mainTab = .home
+                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { authorTarget = item.author }
+                             },
+                             onMessages: { mainTab = .messages })
+                    .environment(\.dyMineVisible, mainTab == .mine)
+                    .tint(nil)
+            }
         }
         .environment(\.dyForwardOpenChat, { receipt in
             forwardedChat = receipt
@@ -4293,25 +4314,6 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                                         onSettings: { showSettings = true })
                         .ignoresSafeArea(.container, edges: [.bottom, .trailing])
                 }
-            } else if mainTab == .home && !cleanScreen && !hidesVideoChrome {
-                // 截图布局：右侧竖向胶囊侧边栏替代底部文字栏
-                DYClassicSideBar(tab: mainTab, channelIsFollow: tab == .follow, unread: noticeUnread,
-                                 onHome: { if tab != .recommend { tapChannel(.recommend) } },
-                                 onFriends: { tapChannel(.follow) },
-                                 onMessages: { mainTab = .messages },
-                                 onMine: { mainTab = .mine }) { moreExtrasMenu }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                    .padding(.trailing, 10)
-                    .padding(.bottom, 70)
-            } else if !DYClassicBarState.shared.hidden.contains(mainTab) {
-                DYClassicBottomBarHost(tab: mainTab, unread: noticeUnread, immersive: cleanScreen && mainTab == .home,
-                                   onSelect: { target in
-                                       mainTab = target
-                                   },
-                                   onImmersive: {
-                                       if mainTab != .home { mainTab = .home }
-                                       cleanScreen.toggle()
-                                   }) { moreExtrasMenu }
             }
         }
         // Only the tab selector inherits this accent. Every tab restores the
@@ -4320,6 +4322,14 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         .toolbarColorScheme(mainTab == .home ? .dark : nil, for: .tabBar)
         // The tab container owns the system status bar when the toolbar axis changes.
         .dyCommentStatusVisibility(hidden: mainTab == .home && hidesCommentStatus)
+        .sheet(isPresented: $showCreateMenu) {
+            NavigationStack {
+                Form { moreExtrasMenu }
+                    .navigationTitle("更多")
+                    .navigationBarTitleDisplayMode(.inline)
+            }
+            .presentationDetents([.medium])
+        }
         .onChange(of: mainTab) { old, selected in
             saveSession()
             if selected != .home { DDPlayback.shared.pauseAll(reason: .cover) }
@@ -5638,12 +5648,12 @@ struct DYClassicVideoPage: View {
             if !cleanScreen && !inlineCommentVisible {
                 info(fg)
                     .frame(maxWidth: bottomBar > 0 ? 560 : .infinity, alignment: .leading)
-                    .padding(.trailing, bottomBar > 0 ? railWidth + chromeSidePadding * 2 : 0)
+                    .padding(.trailing, bottomBar > 0 ? max(railWidth + chromeSidePadding * 2, systemColumnInset) : 0)
                     .padding(.trailing, conceptChrome ? max(0, DYConceptMetrics.trailingReserve - contentInsets.trailing) : 0)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, chromeSidePadding)
                     .padding(contentInsets)
-                    .padding(.bottom, DYDuoMetrics.mediaBottomPadding(mediaBottomInset) + (item.images.isEmpty ? 16 * ui : 16) + (bottomBar > 0 ? 64 : 0))
+                    .padding(.bottom, DYDuoMetrics.mediaBottomPadding(mediaBottomInset) + (item.images.isEmpty ? 16 * ui : 16) + (bottomBar > 0 ? 24 : 0))
             }
         }
         .overlay(alignment: .trailing) {
@@ -5688,6 +5698,8 @@ struct DYClassicVideoPage: View {
         .overlay(alignment: .bottom) {
             if bottomBar > 0 && !conceptChrome && !cleanScreen && !inlineCommentVisible && !inlineNavigation && isCurrent {
                 bottomInteractionRow(fg)
+                    .frame(maxWidth: .infinity)
+                    .padding(.trailing, systemColumnInset)
                     .padding(.bottom, 10)
             }
         }

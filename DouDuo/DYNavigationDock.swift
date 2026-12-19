@@ -5,7 +5,7 @@ import UIKit
 enum DYMainTab: String, CaseIterable, Hashable {
     /// 当前大页的持久化键（重启恢复要和代码状态一致）
     static let storageKey = "duoduomain_tab_v1"
-    case mine = "我的", messages = "消息", home = "首页"
+    case home = "首页", friends = "朋友", create = "加号", messages = "消息", mine = "我的"
 }
 
 /// Reject Home reselection at the native tab controller, before the system
@@ -101,8 +101,8 @@ struct DYSystemTabBar: ViewModifier {
     @AppStorage(DDChromeMode.key) private var mode = DDChromeMode.classic.rawValue
     @ViewBuilder func body(content: Content) -> some View {
         if #available(iOS 27.1, *), DDChromeMode.isClassic(mode) {
-            content.toolbarVisibility(.hidden, for: .tabBar)
-                .toolbarVerticalBehavior(.disabled)
+            content.toolbarVisibility(hidden ? .hidden : .visible, for: .tabBar)
+                .toolbarVerticalBehavior(.automatic)
                 .toolbarBackgroundVisibility(.hidden, for: .bottomBar)
                 .safeAreaPadding(.bottom, hidden || owner == nil || owner == .home && DDChromeMode.isConcept(mode) ? 0 : DYClassicBottomBarHeight)
                 .onChange(of: hidden, initial: true) { _, h in
@@ -538,101 +538,5 @@ struct DYAuthorFollowMark: View {
         .overlay {
             if busy { ProgressView().controlSize(.mini).tint(.white) }
         }
-    }
-}
-
-@available(iOS 27.1, *)
-struct DYClassicBottomBarHost<More: View>: View {
-    let tab: DYMainTab
-    let unread: Int
-    let immersive: Bool
-    let onSelect: (DYMainTab) -> Void
-    let onImmersive: () -> Void
-    @ViewBuilder let more: () -> More
-    var body: some View {
-        GeometryReader { g in
-            DYClassicBottomBar(tab: tab, unread: unread, immersive: immersive, onSelect: onSelect,
-                               onImmersive: onImmersive, more: more)
-                .padding(.leading, g.safeAreaInsets.leading)
-                .frame(width: g.size.width + g.safeAreaInsets.leading + g.safeAreaInsets.trailing)
-                .offset(x: -g.safeAreaInsets.leading)
-                .frame(maxHeight: .infinity, alignment: .bottom)
-        }
-        .frame(height: DYClassicBottomBarHeight)
-        .padding(.bottom, 4)
-        .ignoresSafeArea(.container, edges: .bottom)
-    }
-}
-
-/// 截图布局：右侧竖向胶囊侧边栏（首页红 / 朋友 / 加号 / 消息 / 我的）
-struct DYClassicSideBar<More: View>: View {
-    let tab: DYMainTab
-    let channelIsFollow: Bool
-    let unread: Int
-    let onHome: () -> Void
-    let onFriends: () -> Void
-    let onMessages: () -> Void
-    let onMine: () -> Void
-    @ViewBuilder let more: () -> More
-
-    var body: some View {
-        VStack(spacing: 26) {
-            item("house.fill", selected: tab == .home && !channelIsFollow, red: true, id: "douyin.side.home", action: onHome)
-            item("person.2", selected: tab == .home && channelIsFollow, id: "douyin.side.friends", action: onFriends)
-            Menu { more() } label: {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(Color.white)
-                        .frame(width: 34, height: 24)
-                    Image(systemName: "plus")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(.black)
-                }
-                .frame(width: 48, height: 40)
-                .contentShape(Rectangle())
-            }
-            .menuStyle(.button)
-            .buttonStyle(.plain)
-            .accessibilityLabel("更多")
-            .accessibilityIdentifier("douyin.more")
-            item("ellipsis.bubble", selected: tab == .messages, badge: unread, id: "douyin.side.messages", action: onMessages)
-            item("person", selected: tab == .mine, id: "douyin.side.mine", action: onMine)
-        }
-        .padding(.vertical, 22)
-        .frame(width: 56)
-        .background(.ultraThinMaterial, in: Capsule())
-        .environment(\.colorScheme, .dark)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("douyin.sideBar")
-    }
-
-    private func item(_ icon: String, selected: Bool, red: Bool = false, badge: Int = 0,
-                      id: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 24, weight: .regular, design: .rounded))
-                .foregroundStyle(selected && red ? Color.red : Color.white.opacity(selected ? 1 : 0.85))
-                .frame(width: 48, height: 40)
-                .background {
-                    if selected {
-                        Circle().fill(Color.white.opacity(0.18)).frame(width: 46, height: 46)
-                    }
-                }
-                .overlay(alignment: .topTrailing) {
-                    if badge > 0 {
-                        Text(badge > 99 ? "99+" : String(badge))
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 4)
-                            .frame(minWidth: 16, minHeight: 16)
-                            .background(Capsule().fill(Color.red))
-                            .offset(x: -2, y: 0)
-                    }
-                }
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier(id)
-        .accessibilityValue(selected ? "已选择" : "")
     }
 }
